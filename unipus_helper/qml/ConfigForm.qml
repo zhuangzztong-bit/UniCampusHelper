@@ -15,6 +15,7 @@ Item {
             "screenshot": screenshotCheck.checked
         }
         accountGroup.collectInto(values)
+        ptaAccountGroup.collectInto(values)
         modelGroup.collectInto(values)
         runtimeGroup.collectInto(values)
         return values
@@ -98,7 +99,7 @@ Item {
                         Layout.fillWidth: true
                         implicitHeight: 36
                         text: configEditor.values[modelData.key] == null ? "" : String(configEditor.values[modelData.key])
-                        echoMode: modelData.key === "password" || modelData.key === "api_key" ? TextInput.Password : TextInput.Normal
+                        echoMode: modelData.key === "password" || modelData.key === "pta_password" || modelData.key === "api_key" ? TextInput.Password : TextInput.Normal
                         placeholderText: modelData.hint
                         placeholderTextColor: Theme.muted
                         color: Theme.ink
@@ -140,12 +141,24 @@ Item {
 
                 FieldGroup {
                     id: accountGroup
+                    visible: configEditor.platformMode === "ucampus"
                     title: "U 校园账号与登录"
                     subtitle: "用于自动登录 U 校园课程工作台"
                     model: [
                         { key: "username", label: "账号 *", hint: "输入 U 校园 AI 版账号", mono: true },
                         { key: "password", label: "密码 *", hint: "输入登录密码", mono: false },
                         { key: "url", label: "登录地址", hint: "U 校园统一登录地址", mono: true }
+                    ]
+                }
+
+                FieldGroup {
+                    id: ptaAccountGroup
+                    visible: configEditor.platformMode === "pta"
+                    title: "PTA 账号与登录"
+                    subtitle: "密码仅供 PTA 自动登录，保存在本机时由 Windows 当前用户加密"
+                    model: [
+                        { key: "pta_username", label: "邮箱或手机号 *", hint: "输入 PTA 登录账号", mono: true },
+                        { key: "pta_password", label: "密码 *", hint: "输入 PTA 登录密码", mono: false }
                     ]
                 }
 

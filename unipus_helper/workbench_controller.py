@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from .course_catalog import CourseCatalogMixin
 from .diagnostics import redact_log
 from .model_api import probe_model
+from .pta import PtaRunner
 from .task_grading import MIN_TASK_SCORE, needs_live_conversation, score_text, selectable_task
 
 
@@ -38,6 +39,7 @@ class WorkbenchController(CourseCatalogMixin):
     """Python state and operations shared with the existing automation backend."""
     def __init__(self, driver=None, solver=None, bot=None, app_globals=None):
         self.driver, self.solver, self.bot = driver, solver, bot
+        self.platform_mode = getattr(bot, "platform_mode", "ucampus")
         self._globals = app_globals or {}
         self.logger = self._globals.get("logger")
         redact_log.add_config(getattr(bot, "config", None))
@@ -54,7 +56,7 @@ class WorkbenchController(CourseCatalogMixin):
         self._ready = False
         self._operation = None
         self._worker = None
-        self._status = "正在登录"
+        self._status = "正在登录" if self.platform_mode == "ucampus" else "正在打开 PTA"
         self._error = ""
         self._exclude_ungraded = False
         self._completed = 0
@@ -96,7 +98,8 @@ class WorkbenchController(CourseCatalogMixin):
                 return
             self._ready = True
             self._status = "就绪"
-        self._add_log("账号登录成功，等待扫描课程。", "success")
+        if self.platform_mode == "ucampus":
+            self._add_log("账号登录成功，等待扫描课程。", "success")
 
     def _redact(self, message):
         return redact_log(message)
@@ -138,7 +141,7 @@ class WorkbenchController(CourseCatalogMixin):
                       "scored": t.get("is_scored"), "score": t.get("score"),
                       "score_abnormal": any(score < MIN_TASK_SCORE for score in self._task_scores(t)),
                       "score_pending": self._has_pending_score(t),
-                      "manual_conversation": needs_live_conversation(t),
+                      "manual_conversation": False,
                       "selectable": selectable_task(t, self._exclude_ungraded),
                       "progress": t.get("progress"), "status": t.get("status", "unknown"),
                       "selected": t["id"] in self._selected} for t in self._tasks]
@@ -198,12 +201,14 @@ class WorkbenchController(CourseCatalogMixin):
         return {"ok": True}
 
     def start_action(self, action, *, task_ids=None):
-        if action not in ("scan", "scan_unit", "run", "quick"):
+        if action not in ("scan", "scan_unit", "run", "quick", "pta"):
             return {"ok": False, "error": "无法识别此操作。"}
+        if (action == "pta") != (self.platform_mode == "pta"):
+            return {"ok": False, "error": "当前选择的平台不支持此操作。"}
         with self._lock:
             if self._closed.is_set() or not self._ready or self._operation:
                 return {"ok": False, "error": "请等待登录或当前操作完成。"}
-            if action in ("run", "quick") and self._api_config_error:
+            if action in ("run", "quick", "pta") and self._api_config_error:
                 return {"ok": False, "error": self._api_status + "。保存模型配置后重新打开工作台。"}
             selected = []
             if action == "run":
@@ -243,11 +248,21 @@ class WorkbenchController(CourseCatalogMixin):
                     for index, task in enumerate(tasks):
                         task["id"] = f"task-{index}"
                     self._tasks = tasks
-                    self._selected = {t["id"] for t in tasks if t.get("is_compulsory")
-                                      and t.get("status") != "done" and selectable_task(t, self._exclude_ungraded)}
+                    self._selected = {t["id"] for t in tasks
+                                      if t.get("status") != "done" and selectable_task(t, self._exclude_ungraded)}
                 self._add_log(f"扫描完成，共发现 {len(tasks)} 项任务。", "success")
             elif action == "run":
                 self._run_selected_tasks(selected)
+            elif action == "pta":
+                def progress(**changes):
+                    with self._lock:
+                        self._total = changes.get("total", self._total)
+                        self._started = changes.get("started", self._started)
+                        self._completed = changes.get("completed", self._completed)
+                        self._active_task = changes.get("title", self._active_task)
+
+                PtaRunner(self.driver, self.bot.config, self._stop_requested,
+                          self._add_log, progress).run()
             else:
                 self.solver.processed_hashes.clear()
                 if not self.solver.solve_current_page() and not self.solver._should_stop():
@@ -255,6 +270,10 @@ class WorkbenchController(CourseCatalogMixin):
             with self._lock:
                 stopped = self._is_stopped()
                 self._status = "已停止" if stopped else "就绪"
+        except InterruptedError:
+            with self._lock:
+                self._status = "已停止"
+            self._add_log("PTA 处理已停止。", "warning")
         except Exception as exc:
             if self._closed.is_set():
                 return
@@ -331,7 +350,7 @@ class WorkbenchController(CourseCatalogMixin):
         groups = task.get("_record_groups") or []
         if groups:
             return any(g["required"] and g["progress"] != 100
-                       and g["kind"] in ("task", "ut", "video", "audio") for g in groups)
+                       and g["kind"] in ("task", "ut", "video", "audio", "text", "discussion") for g in groups)
         return task.get("progress") != 100
 
     @staticmethod

@@ -5,7 +5,7 @@ import QtQuick.Layouts
 ApplicationWindow {
     id: window
     objectName: "configWindow"
-    title: configEditor.firstRun ? "UniCampusHelper 初始配置" : "UniCampusHelper 系统配置"
+    title: "UniCampusHelper 初始配置"
     width: 820; height: 820
     minimumWidth: 640; minimumHeight: 560
     visible: true
@@ -36,7 +36,9 @@ ApplicationWindow {
             spacing: 4
             UiText { text: "系统配置"; font.pixelSize: 24; font.weight: Font.DemiBold }
             UiText {
-                text: configEditor.firstRun ? "请先填写 U 校园账号与大模型接口必填项，保存后自动进入工作台" : "管理账号、大模型接口与语音浏览器配置"
+                text: configEditor.firstRun
+                    ? (configEditor.platformMode === "pta" ? "请先填写 PTA 账号密码与大模型接口，保存后自动登录" : "请先填写 U 校园账号与大模型接口必填项，保存后自动进入工作台")
+                    : "管理账号、大模型接口与语音浏览器配置"
                 color: Theme.muted; font.pixelSize: 13
             }
         }

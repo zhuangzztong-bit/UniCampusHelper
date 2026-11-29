@@ -12,6 +12,7 @@ import os
 import platform
 import shutil
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 DEFAULT_BROWSER = "edge"
@@ -33,6 +34,7 @@ class BrowserSpec:
     installer_url: Optional[str] = None
     manual_install_hint: Tuple[str, ...] = ()
     macos_package: str = ""
+    driver_name: str = ""
 
     @property
     def supports_auto_install(self) -> bool:
@@ -57,6 +59,39 @@ class BrowserSpec:
             if found:
                 return found
         return None
+
+    def cached_driver_path(self, cache_root: Optional[str], install_path: Optional[str]) -> Optional[str]:
+        """Windows 上优先使用 Selenium 缓存中与浏览器同构建号的驱动。"""
+        if platform.system() != "Windows" or not cache_root or not install_path or not self.driver_name:
+            return None
+        platform_dir = {
+            "amd64": "win64", "x86_64": "win64",
+            "x86": "win32", "i386": "win32",
+            "arm64": "arm64", "aarch64": "arm64",
+        }.get(platform.machine().lower())
+        if not platform_dir:
+            return None
+        try:
+            version = _windows_product_version(install_path)
+            if not version:
+                return None
+            major, minor, build, patch = map(str, version)
+            version_prefix = ".".join((major, minor, build))
+            root = Path(cache_root).resolve() / self.driver_name / platform_dir
+            driver_exe = f"{self.driver_name}.exe"
+            exact = root / f"{version_prefix}.{patch}" / driver_exe
+            if exact.is_file():
+                return str(exact)
+
+            versions = []
+            for directory in root.glob(f"{version_prefix}.*"):
+                patch_number = directory.name.rsplit(".", 1)[-1]
+                candidate = directory / driver_exe
+                if patch_number.isascii() and patch_number.isdecimal() and candidate.is_file():
+                    versions.append((int(patch_number), candidate))
+            return str(max(versions, key=lambda item: item[0])[1]) if versions else None
+        except OSError:
+            return None
 
     def _windows_app_path(self) -> Optional[str]:
         """从注册表 App Paths 读取安装位置。
@@ -100,6 +135,43 @@ class BrowserSpec:
         return tuple(paths)
 
 
+def _windows_product_version(path: str) -> Optional[tuple[int, int, int, int]]:
+    """读取指定浏览器 EXE 的版本资源，无需运行浏览器或 PowerShell。"""
+    import ctypes
+    from ctypes import wintypes
+
+    api = ctypes.WinDLL("version")
+    api.GetFileVersionInfoSizeW.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD))
+    api.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+    api.GetFileVersionInfoW.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+    )
+    api.GetFileVersionInfoW.restype = wintypes.BOOL
+    api.VerQueryValueW.argtypes = (
+        wintypes.LPCVOID, wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.UINT),
+    )
+    api.VerQueryValueW.restype = wintypes.BOOL
+
+    size = api.GetFileVersionInfoSizeW(path, None)
+    if not size:
+        return None
+    resource = ctypes.create_string_buffer(size)
+    if not api.GetFileVersionInfoW(path, 0, size, resource):
+        return None
+    value = ctypes.c_void_p()
+    length = wintypes.UINT()
+    header = wintypes.DWORD * 6  # VS_FIXEDFILEINFO 截至 dwProductVersionLS
+    if (not api.VerQueryValueW(resource, "\\", ctypes.byref(value), ctypes.byref(length))
+            or not value.value or length.value < ctypes.sizeof(header)):
+        return None
+    fixed = ctypes.cast(value, ctypes.POINTER(header)).contents
+    if fixed[0] != 0xFEEF04BD:
+        return None
+    high, low = fixed[4:6]
+    return (high >> 16, high & 0xffff, low >> 16, low & 0xffff) if high else None
+
+
 EDGE = BrowserSpec(
     key="edge",
     display_name="Microsoft Edge",
@@ -119,6 +191,7 @@ EDGE = BrowserSpec(
     installer_url="https://go.microsoft.com/fwlink/?linkid=2108834&Channel=Stable&language=zh-cn",
     manual_install_hint=("https://www.microsoft.com/edge",),
     macos_package="microsoft-edge",
+    driver_name="msedgedriver",
 )
 
 # Chrome 只做检测与提示，不提供自动安装：官方安装包源在部分网络下不可达，
@@ -142,14 +215,10 @@ CHROME = BrowserSpec(
     installer_url=None,
     manual_install_hint=("https://www.google.com/chrome/",),
     macos_package="google-chrome",
+    driver_name="chromedriver",
 )
 
 BROWSERS: Dict[str, BrowserSpec] = {spec.key: spec for spec in (EDGE, CHROME)}
-
-
-def default_installed_browser() -> str:
-    """Use an installed browser for new or legacy configurations without a choice."""
-    return next((spec.key for spec in BROWSERS.values() if spec.detect_install_path()), DEFAULT_BROWSER)
 
 # 配置里可能出现的写法，统一收敛到 key
 _ALIASES = {

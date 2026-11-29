@@ -8,9 +8,10 @@ from urllib.parse import quote, quote_plus
 from .config_store import read_config
 
 
-_SECRET_FIELDS = ("username", "password", "api_key", "token_full", "voice_clone_api_key")
+_SECRET_FIELDS = ("username", "password", "pta_username", "pta_password",
+                  "api_key", "token_full", "voice_clone_api_key")
 _SECRET_PATTERN = (
-    r"(?:password|api[-_]?key|voice_clone_api_key|__token|token(?:_full)?|"
+    r"(?:pta_username|pta_password|password|api[-_]?key|voice_clone_api_key|__token|token(?:_full)?|"
     r"access_?token|refresh_?token|authorization|cookie|set-cookie|ticket)"
 )
 _QUERY = re.compile(r'(?i)(?P<label>[?&](?:password|api[-_]?key|token|access_token|ticket|code|'

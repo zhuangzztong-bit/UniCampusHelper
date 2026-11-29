@@ -19,7 +19,7 @@ import tempfile
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -305,6 +305,57 @@ def check_startup_diagnostics() -> None:
     print("[PASS] Startup without required imports reports a diagnostic, and FFmpeg is optional for core startup")
 
 
+def check_startup_driver_cache() -> None:
+    import UnipusAI_Helper as uah
+    from unipus_helper import browser
+
+    with tempfile.TemporaryDirectory(prefix="ucampus-driver-cache-") as folder:
+        cache = Path(folder) / "selenium"
+        chrome = browser.CHROME
+        exact = cache / "chromedriver/win64/156.0.8078.80/chromedriver.exe"
+        compatible = cache / "chromedriver/win64/156.0.8078.91/chromedriver.exe"
+        other_build = cache / "chromedriver/win64/156.0.8079.1/chromedriver.exe"
+        edge = cache / "msedgedriver/win64/156.0.8078.80/msedgedriver.exe"
+        for executable in (exact, compatible, other_build, edge):
+            executable.parent.mkdir(parents=True)
+            executable.touch()
+        with patch.object(browser.platform, "system", return_value="Windows"), \
+                patch.object(browser.platform, "machine", return_value="AMD64"), \
+                patch.object(browser, "_windows_product_version", return_value=(156, 0, 8078, 80)) as version, \
+                patch.object(type(chrome), "detect_install_path", return_value="chrome.exe"), \
+                patch.dict(os.environ, {"SE_CACHE_PATH": str(cache)}):
+            assert chrome.cached_driver_path(str(cache), "chrome.exe") == str(exact)
+            assert browser.EDGE.cached_driver_path(str(cache), "msedge.exe") == str(edge)
+            version.return_value = (156, 0, 8078, 92)
+            assert chrome.cached_driver_path(str(cache), "chrome.exe") == str(compatible)
+            version.return_value = (156, 0, 8080, 1)
+            assert chrome.cached_driver_path(str(cache), "chrome.exe") is None
+            version.return_value = (156, 0, 8078, 80)
+
+            bot = uah.UCampusBot.__new__(uah.UCampusBot)
+            bot.browser = chrome
+            options, _, _ = browser.driver_api(chrome)
+            driver = Mock()
+            open_browser = Mock(return_value=driver)
+            service = Mock(side_effect=lambda **kwargs: SimpleNamespace(path=None))
+            with patch.object(uah, "driver_api", return_value=(options, open_browser, service)):
+                assert bot._start_browser(folder) is driver
+                assert open_browser.call_args.kwargs["service"].path == str(exact)
+
+                open_browser.reset_mock()
+                open_browser.side_effect = [uah.NoSuchDriverException("removed cached driver"), driver]
+                assert bot._start_browser(folder) is driver
+                assert [c.kwargs["service"].path for c in open_browser.call_args_list] == [str(exact), None]
+
+                open_browser.reset_mock()
+                open_browser.side_effect = None
+                service.side_effect = None
+                service.return_value = SimpleNamespace(path="configured-driver.exe")
+                assert bot._start_browser(folder) is driver
+                assert open_browser.call_args.kwargs["service"].path == "configured-driver.exe"
+    print("[PASS] Windows browser/driver cache matching, discovery fallback, and explicit override")
+
+
 def check_configuration_and_run_log() -> None:
     from PySide6.QtGui import QGuiApplication
     from unipus_helper.config_store import read_config, write_config
@@ -361,6 +412,274 @@ def check_configuration_and_run_log() -> None:
     print("[PASS] Atomic configuration failure leaves old JSON intact, and disk, UI and full log exports redact credentials")
 
 
+def check_all_tasks_completion_fixes() -> None:
+    import UnipusAI_Helper as uah
+    from unipus_helper.task_grading import selectable_task
+    from unipus_helper.workbench_controller import WorkbenchController
+
+    # 1. Talk with AI 可被勾选，且不被误标为“需手动对话”
+    talk_task = {"l1_title": "Talk with AI", "is_compulsory": False, "is_scored": True, "status": "todo"}
+    assert selectable_task(talk_task, exclude_ungraded=False) is True
+
+    with patch.object(threading.Thread, "start"):
+        wb = WorkbenchController()
+    wb._tasks = [dict(talk_task, id="task-0")]
+    snap = wb.snapshot()
+    assert snap["tasks"][0]["manual_conversation"] is False
+    assert wb._can_retry_after_verification({
+        "_catalog_matched": True, "_record_groups": [{"kind": "text", "required": True, "progress": 0}]
+    }) is True
+    assert wb._can_retry_after_verification({
+        "_catalog_matched": True, "_record_groups": [{"kind": "discussion", "required": True, "progress": 0}]
+    }) is True
+
+    # 2. discussion_group 分类、平台进度判定与低分客观题重做
+    assert uah.PublishQuestionParser.classify_group("discussion_group") == "discussion"
+    solver = uah.AISolver.__new__(uah.AISolver)
+    solver._publish_scope_url = "https://ucontent.unipus.cn/course-v3:unit4"
+    solver._publish_record_route_matches = lambda url: True
+    solver.publish_parser = SimpleNamespace(group_submitted=lambda g: False)
+    solver._current_directory_task = {
+        "_record_matched": True,
+        "_record_groups": [{"kind": "discussion", "required": True, "progress": 0}],
+    }
+    assert solver._publish_discussion_already_done(object()) is False
+    solver._current_directory_task["_record_groups"][0]["progress"] = 100
+    assert solver._publish_discussion_already_done(object()) is True
+
+    solver._current_directory_task = {
+        "_record_groups": [{"kind": "task", "scored": True, "score": 75.0, "progress": 100}]
+    }
+    obj_group = {"type": "multi_choice_group", "kind": "choice", "element": object()}
+    disc_group = {"type": "discussion_group", "kind": "discussion", "element": object()}
+    assert solver._publish_unrecorded_objective_group([obj_group, disc_group]) is obj_group
+
+    # 3. 服务端已达标任务快跳（兼容新版 group 记录与旧版黄皮书空 group 叶子记录）
+    assert solver._is_task_fully_satisfied_on_server({
+        "_directory_url": "https://ucloud.unipus.cn/app/cmgt/resource-detail/1",
+        "status": "done", "_record_matched": True,
+        "_record_groups": [{"kind": "video", "required": True, "progress": 100, "scored": True, "score": 87.5}],
+    }) is True
+    assert solver._is_task_fully_satisfied_on_server({
+        "_directory_url": "https://ucloud.unipus.cn/app/cmgt/resource-detail/1",
+        "status": "done", "_record_matched": True, "is_scored": True, "score": 100.0, "progress": 100,
+        "_record_groups": [],
+    }) is True
+    assert solver._is_task_fully_satisfied_on_server({
+        "_directory_url": "https://ucloud.unipus.cn/app/cmgt/resource-detail/1",
+        "status": "done", "_record_matched": True, "is_scored": True, "score": 75.0, "progress": 100,
+        "_record_groups": [],
+    }) is False
+    print("[PASS] All-tasks completion, discussion, objective-reopen, and fast-skip checks passed")
+
+
+def check_setup_logging_flushes_and_handles_none_stdout() -> None:
+    import UnipusAI_Helper as uah
+
+    test_logger = logging.getLogger("UCampusBot")
+    orig_handlers = list(test_logger.handlers)
+    orig_stdout = sys.stdout
+    tmp_base = Path(tempfile.mkdtemp(prefix="uc_log_test_"))
+    try:
+        test_logger.handlers.clear()
+        sys.stdout = None
+        with patch.object(uah, "BASE_DIR", str(tmp_base)):
+            ret_logger = uah.setup_logging()
+            assert ret_logger is test_logger
+            ret_logger.info("flush-check-under-pythonw")
+            log_files = sorted((tmp_base / "logs").glob("ucampus_*.log"))
+            assert len(log_files) == 1
+            # 不关闭 handler 直接读磁盘文件，确认已即时 flush
+            disk_text = log_files[0].read_text(encoding="utf-8")
+            assert "flush-check-under-pythonw" in disk_text
+    finally:
+        for h in list(test_logger.handlers):
+            try:
+                h.close()
+            except Exception:
+                pass
+        test_logger.handlers[:] = orig_handlers
+        sys.stdout = orig_stdout
+        if (tmp_base / "logs").is_dir():
+            for child in (tmp_base / "logs").glob("*"):
+                child.unlink(missing_ok=True)
+            (tmp_base / "logs").rmdir()
+        if tmp_base.is_dir():
+            tmp_base.rmdir()
+    print("[PASS] setup_logging flushes immediately and safely handles sys.stdout=None")
+
+
+def check_ucontent_ai_spoken_sdk_and_no_header_false_positive() -> None:
+    import UnipusAI_Helper as uah
+
+    def _make_solver():
+        s = uah.AISolver.__new__(uah.AISolver)
+        s.stop_requested = threading.Event()
+        s._publish_processed_groups = set()
+        s._current_directory_task = {"l1_title": "Talk with AI 1"}
+        s._publish_scope = None
+        s._get_transcriber = lambda: None
+        s.ai_client = SimpleNamespace(
+            ask=lambda prompt, **kw: '[{"ai": "What brings you here?", "user": "I would like to practice booking a hotel room for my trip next month."}]'
+        )
+        s.publish_executor = SimpleNamespace(
+            RECORD_MAX_SECONDS=90,
+            RECORD_LEAD_PAD=0.5,
+            _tts=lambda: SimpleNamespace(
+                synthesize=lambda text, max_sec: ("mp3", b"ID3-fake-cloned-audio-bytes"),
+                last_error="",
+            ),
+            _speech_audio=lambda text, idx: b"ID3-fake-cloned-audio-bytes",
+            _publish_submit_diagnostic=lambda root: "no-controls",
+        )
+        return s
+
+    # 1. 不支持 PC 端提示页 + 仅标题DOM时，绝不误点标题伪报完成
+    class FakeUnsupportedDriver:
+        def __init__(self, submit_pass):
+            self.submit_pass = submit_pass
+            self.submitted_payloads = []
+            self.scripts = []
+
+        def set_script_timeout(self, t):
+            pass
+
+        def execute_async_script(self, script, *args):
+            if "hasUnsupportedNotice" in script:
+                return {
+                    "found": True,
+                    "hasUnsupportedNotice": True,
+                    "courseId": "course-v1:test",
+                    "groupId": "u5g1",
+                    "allIds": ["q_ai_1"],
+                    "alreadyPassed": False,
+                    "aiQuestions": [{
+                        "quesId": "q_ai_1", "title": "Talk with AI 1", "role": "Traveler",
+                        "replyType": "ai-spoken", "subQuesNum": 0, "direction": "Role-play hotel check-in",
+                    }],
+                }
+            if "uploader.create" in script:
+                self.submitted_payloads = list(args)
+                if self.submit_pass:
+                    return {
+                        "ok": True, "passed": True, "targetSubmitQid": "q_ai_1",
+                        "uploadedSummary": [{"quesId": "q_ai_1", "audioUrl": "https://cdn.example.com/1.mp3", "turns": 1, "preview": "I would like"}],
+                    }
+                return {"ok": False, "passed": False, "error": "server_rejected"}
+            return {"ok": False}
+
+        def execute_script(self, script, *args):
+            self.scripts.append(script)
+            return None
+
+    solver_ok = _make_solver()
+    solver_ok.driver = FakeUnsupportedDriver(submit_pass=True)
+    with patch.object(threading.Event, "wait", return_value=False):
+        assert solver_ok._handle_ai_oral_conversation(None, is_publish=False, topic_hint="Talk with AI 1") is True
+    assert len(solver_ok.driver.submitted_payloads) == 3
+    assert solver_ok.driver.submitted_payloads[0] == "u5g1"
+    assert solver_ok.driver.scripts == []  # 直接通过 SDK 完成，未触碰任何可疑标题点击
+
+    solver_fail = _make_solver()
+    solver_fail.driver = FakeUnsupportedDriver(submit_pass=False)
+    assert solver_fail._handle_ai_oral_conversation(None, is_publish=False, topic_hint="Talk with AI 1") is False
+    print("[PASS] ucontent AISpoken SDK submission (pass/fail) & header-click false-positive prevention passed")
+
+
+def check_ipublish_jingdukewen_spacer_and_nested_discussion() -> None:
+    import UnipusAI_Helper as uah
+    from contextlib import contextmanager
+
+    solver = uah.AISolver.__new__(uah.AISolver)
+    solver.stop_requested = threading.Event()
+    solver._publish_processed_groups = set()
+    solver._current_directory_task = {
+        "_record_matched": True,
+        "_record_groups": [{"kind": "discussion", "required": True, "progress": 0}],
+    }
+    solver._publish_scope = SimpleNamespace(title="Unit 4 Task")
+    solver.ai_client = SimpleNamespace(
+        ask=lambda prompt, **kw: "Digital preservation of the Mogao Grottoes allows scholars worldwide to study ancient murals without exposing delicate pigments to humidity."
+    )
+    solver.publish_parser = SimpleNamespace(
+        group_direction=lambda g: "Discuss digital heritage.",
+        _answer_textareas=lambda root: [],
+        group_submitted=lambda g: False,
+    )
+    solver.publish_executor = SimpleNamespace(
+        find_submit_button=lambda ctx: None,
+        _fill_text_input_verified=lambda inp, val: True,
+        _dismiss_publish_confirm_modal=lambda: None,
+        rejection_message=lambda: "",
+        _publish_submit_diagnostic=lambda ctx: "ok",
+    )
+
+    # 1. jingdukewen + spacer scroll
+    marker_el = object()
+    rg_el = object()
+    read_el = object()
+    executed_js = []
+    clicked_els = []
+
+    class FakePublishDriver:
+        def __init__(self):
+            self.frames = []
+            self.parent_switches = 0
+
+        class _Switch:
+            def __init__(self, outer):
+                self.outer = outer
+
+            def frame(self, f):
+                self.outer.frames.append(f)
+
+            def parent_frame(self):
+                self.outer.parent_switches += 1
+
+        @property
+        def switch_to(self):
+            return FakePublishDriver._Switch(self)
+
+        def execute_script(self, script, *args):
+            executed_js.append(script)
+            if "jingdukewen" in script and "getBoundingClientRect" in script:
+                return marker_el
+            if "window.finishNodeStudy" in script:
+                return "anchor_disc_1"
+            if "const g = arguments[0];" in script and "querySelectorAll('iframe')" in script:
+                return "nested_iframe_el"
+            if "我的评论" in script:
+                # 嵌套 iframe 内已有历史本人评论
+                return len(self.frames) > 0
+            return None
+
+    solver.driver = FakePublishDriver()
+
+    @contextmanager
+    def fake_scan(selector, fallback_selector=""):
+        if "rich_text_read_group" in selector:
+            yield [rg_el]
+        else:
+            yield [read_el]
+
+    solver._publish_scan_nodes = fake_scan
+    with patch.object(uah.WebDriverHelper, "safe_click", side_effect=lambda d, el: clicked_els.append(el) or True):
+        with patch.object(threading.Event, "wait", return_value=False):
+            triggered = solver._publish_trigger_jingdukewen()
+            scrolled = solver._publish_scroll_readable([read_el])
+            disc_res = solver._publish_handle_discussion_group(object(), "disc_key", lambda: object())
+
+    assert triggered == 1 and marker_el in clicked_els
+    assert scrolled == 1
+    assert any("__uc_study_track_spacer__" in s and "appendChild" in s for s in executed_js)
+    assert any("__uc_study_track_spacer__" in s and "removeChild" in s for s in executed_js)
+    assert solver.driver.frames == ["nested_iframe_el"]
+    assert solver.driver.parent_switches == 1
+    assert any("window.finishNodeStudy" in s for s in executed_js)
+    assert disc_res == "submitted" and "disc_key" in solver._publish_processed_groups
+    print("[PASS] ipublish jingdukewen click, viewport-exit spacer scroll, and nested discussion iframe passed")
+
+
 def main() -> int:
     from unipus_helper.meta import APP_VERSION
 
@@ -371,7 +690,12 @@ def main() -> int:
     check_legacy_submission_receipt()
     check_stopped_batch_verification()
     check_startup_diagnostics()
+    check_startup_driver_cache()
     check_configuration_and_run_log()
+    check_all_tasks_completion_fixes()
+    check_setup_logging_flushes_and_handles_none_stdout()
+    check_ucontent_ai_spoken_sdk_and_no_header_false_positive()
+    check_ipublish_jingdukewen_spacer_and_nested_discussion()
     print(f"=== ALL UniCampusHelper v{APP_VERSION} RELEASE CHECKS PASSED ===")
     return 0
 

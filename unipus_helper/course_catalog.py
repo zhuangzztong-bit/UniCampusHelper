@@ -121,18 +121,22 @@ class CourseCatalogMixin:
         tabs = []
         try:
             player_unit = ''
-            if self.solver._is_publish_page():
-                route = self.driver.current_url
-                resource = parse_qs(urlsplit(route).query).get('courseResourceId', [''])[0]
+            cur_url = self.driver.current_url or ''
+            cur_parts = urlsplit(cur_url)
+            resource = parse_qs(cur_parts.query).get('courseResourceId', [''])[0]
+            is_player_detail = self.solver._is_publish_page() or (
+                cur_parts.hostname == 'ucontent.unipus.cn' and resource.isdigit()
+            )
+            if is_player_detail:
                 if not resource.isdigit():
                     raise ValueError('播放器地址缺少 courseResourceId，无法定位课程目录')
-                match = re.search(r'/courseware/([^/]+)', urlsplit(route).fragment)
+                match = re.search(r'/courseware/([^/]+)', cur_parts.fragment)
                 player_unit = match.group(1) if match else ''
-                if current_unit_only and not player_unit:
+                if current_unit_only and not player_unit and self.solver._is_publish_page():
                     raise ValueError('播放器地址缺少单元标识，无法确认当前单元')
                 self.gui_log_queue.put('从播放器返回本教材课程目录，读取任务列表')
                 self.driver.get(f'https://ucloud.unipus.cn/app/cmgt/resource-detail/{resource}')
-            unit_container = self.WebDriverWait(self.driver, 5).until(
+            unit_container = self.WebDriverWait(self.driver, 12).until(
                 self.EC.presence_of_element_located((self.By.CSS_SELECTOR, '[class*="unitTabScrollContainer"]'))
             )
             unit_tabs = unit_container.find_elements(self.By.CSS_SELECTOR, ":scope > *")
@@ -163,6 +167,26 @@ class CourseCatalogMixin:
                     raise ValueError('课程目录中找不到播放器当前单元')
             directory_url = self.driver.current_url
 
+            def _expand_collapsed_sections():
+                try:
+                    expanded = self.driver.execute_script("""
+                        let clicked = 0;
+                        for (const item of document.querySelectorAll('.ant-collapse-item')) {
+                            if (!item.getClientRects().length || item.closest('.ant-tabs-tabpane-inactive, [aria-hidden="true"]'))
+                                continue;
+                            if (item.classList.contains('ant-collapse-item-active')) continue;
+                            const head = item.querySelector(':scope > .ant-collapse-header');
+                            if (head && head.getClientRects().length) {
+                                try { head.click(); clicked++; } catch (e) {}
+                            }
+                        }
+                        return clicked;
+                    """) or 0
+                    if expanded:
+                        time.sleep(0.25)
+                except Exception:
+                    pass
+
             def collect_unit(info, click_tab: bool):
                 name_counts = {}
                 if click_tab:
@@ -174,6 +198,7 @@ class CourseCatalogMixin:
                         except Exception:
                             return
                     time.sleep(0.9)
+                _expand_collapsed_sections()
                 tasks = self.driver.execute_script(self.READ_TASKS_JS) or []
                 elements = self.driver.find_elements(self.By.CSS_SELECTOR, self.TASK_ITEM_SELECTOR)
                 for task in tasks:
@@ -319,6 +344,24 @@ class CourseCatalogMixin:
                     time.sleep(0.9)
                 else:
                     time.sleep(0.35)
+                try:
+                    expanded = self.driver.execute_script("""
+                        let clicked = 0;
+                        for (const item of document.querySelectorAll('.ant-collapse-item')) {
+                            if (!item.getClientRects().length || item.closest('.ant-tabs-tabpane-inactive, [aria-hidden="true"]'))
+                                continue;
+                            if (item.classList.contains('ant-collapse-item-active')) continue;
+                            const head = item.querySelector(':scope > .ant-collapse-header');
+                            if (head && head.getClientRects().length) {
+                                try { head.click(); clicked++; } catch (e) {}
+                            }
+                        }
+                        return clicked;
+                    """) or 0
+                    if expanded:
+                        time.sleep(0.25)
+                except Exception:
+                    pass
                 try:
                     label = self.driver.execute_script(self.UNIT_LABEL_JS, unit_tab) or ""
                 except Exception:

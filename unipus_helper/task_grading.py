@@ -182,5 +182,4 @@ def needs_live_conversation(task):
 
 
 def selectable_task(task, exclude_ungraded=False):
-    return (not needs_live_conversation(task)
-            and not (exclude_ungraded and task.get('is_scored') is False))
+    return not (exclude_ungraded and task.get('is_scored') is False)

@@ -17,11 +17,11 @@ from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 from shiboken6 import delete as delete_qt_object
 
-from .browser import default_installed_browser
 from .config_store import read_config, write_config
 from .diagnostics import RedactingFormatter, redact_log
 from .model_api import model_settings_error, probe_model
 from .paths import PROJECT_ROOT, QML_DIR
+from .secret_store import protect_pta_password, unprotect_pta_password
 from .task_grading import score_text
 from .workbench_controller import WorkbenchController
 
@@ -29,6 +29,8 @@ from .workbench_controller import WorkbenchController
 DEFAULT_CONFIG = {
     "username": "",
     "password": "",
+    "pta_username": "",
+    "pta_password": "",
     "url": "https://uai.unipus.cn/sso/index.html?service=https%3A%2F%2Fucloud.unipus.cn%2Fhome",
     "token_full": "",
     "api_key": "",
@@ -69,13 +71,18 @@ def load_config(path):
         cfg = read_config(path)
     except FileNotFoundError:
         cfg = {}
-    if not cfg.get("browser"):
-        cfg["browser"] = default_installed_browser()
+    try:
+        cfg["pta_password"] = unprotect_pta_password(cfg.get("pta_password", ""))
+    except ValueError:
+        cfg["pta_password"] = ""
+        logging.getLogger("UCampusBot").warning("PTA 密码无法读取，请在设置中重新保存。")
     return DEFAULT_CONFIG | cfg
 
 
 def save_config(path, data: dict):
     out = dict(data)
+    redact_log.add_config(out)
+    out["pta_password"] = protect_pta_password(str(out.get("pta_password") or ""))
     token = out.get("token_full", "")
     if token and isinstance(token, str):
         token = token.strip()
@@ -97,10 +104,11 @@ class ConfigEditor(QObject):
     apiTestFinished = Signal(str, bool)
     _apiTestResult = Signal(str, bool)
 
-    def __init__(self, path, first_run=False, on_saved=None):
+    def __init__(self, path, first_run=False, on_saved=None, platform_mode="ucampus"):
         super().__init__()
         self.path = path
         self.first_run = first_run
+        self.platform_mode = platform_mode
         self.completed = False
         self._on_saved = on_saved
         self.cfg = load_config(path)
@@ -114,6 +122,10 @@ class ConfigEditor(QObject):
     @Property(bool, constant=True)
     def firstRun(self):
         return self.first_run
+
+    @Property(str, constant=True)
+    def platformMode(self):
+        return self.platform_mode
 
     @Property(bool, notify=apiTestingChanged)
     def apiTesting(self):
@@ -155,16 +167,16 @@ class ConfigEditor(QObject):
             return
         data.update(values)
         for key in DEFAULT_CONFIG:
-            if key in _BOOL_KEYS or key in _FLOAT_KEYS or key in _INT_KEYS:
+            if key in _BOOL_KEYS or key in _FLOAT_KEYS or key in _INT_KEYS or key == "pta_password":
                 continue
             if key in data and data[key] is not None:
                 data[key] = str(data[key]).strip()
-        missing = [
-            label for key, label in (
-                ("username", "账号"), ("password", "密码"),
-                ("api_key", "API Key"), ("base_url", "API 地址"), ("model", "模型名称"),
-            ) if not data.get(key)
-        ]
+        required = [("api_key", "API Key"), ("base_url", "API 地址"), ("model", "模型名称")]
+        if self.platform_mode == "ucampus":
+            required[:0] = [("username", "账号"), ("password", "密码")]
+        else:
+            required[:0] = [("pta_username", "PTA 账号"), ("pta_password", "PTA 密码")]
+        missing = [label for key, label in required if not data.get(key)]
         if missing:
             self.saved.emit("请填写必填项：" + "、".join(missing), False)
             return
@@ -215,22 +227,52 @@ class ConfigEditor(QObject):
         self.saved.emit(message, True)
 
 
-def setup_first_run():
+def setup_first_run(platform_mode="ucampus"):
     QQuickStyle.setStyle("Basic")
     app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
     _, mono_family = configure_ui_font(app)
-    config_path = PROJECT_ROOT / "config.json"
-    editor = ConfigEditor(config_path, first_run=not config_path.is_file())
+    editor = ConfigEditor(PROJECT_ROOT / "config.json", first_run=True, platform_mode=platform_mode)
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty("uiMonoFont", mono_family)
     engine.rootContext().setContextProperty("configEditor", editor)
     engine.load(QUrl.fromLocalFile(str(QML_DIR / "ConfigEditor.qml")))
     if not engine.rootObjects():
         raise RuntimeError("配置界面加载失败")
-    logging.getLogger("UCampusBot").info("配置窗口已加载")
     app.exec()
     delete_qt_object(engine)
     return app, editor.completed
+
+
+class PlatformChoice(QObject):
+    def __init__(self):
+        super().__init__()
+        self.selected = None
+
+    @Slot(str)
+    def choose(self, platform):
+        if platform in ("ucampus", "pta"):
+            self.selected = platform
+            QGuiApplication.quit()
+
+
+def choose_platform():
+    """Ask which platform to launch before creating a browser or login thread."""
+    QQuickStyle.setStyle("Basic")
+    app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
+    app.setApplicationName("UniCampusHelper")
+    app.setWindowIcon(QIcon(str(QML_DIR / "icons" / "app.svg")))
+    chooser = PlatformChoice()
+    engine = QQmlApplicationEngine()
+    engine.setInitialProperties({"platformChooser": chooser})
+    try:
+        engine.load(QUrl.fromLocalFile(str(QML_DIR / "PlatformChooser.qml")))
+        if not engine.rootObjects():
+            raise RuntimeError("平台选择界面加载失败")
+        app.exec()
+        return chooser.selected
+    finally:
+        delete_qt_object(engine)
+        delete_qt_object(chooser)
 
 
 def configure_ui_font(app):
@@ -974,6 +1016,12 @@ class NativeBridge(QObject):
         self._result(result)
         return bool(result.get("ok"))
 
+    @Slot(result=bool)
+    def startPta(self):
+        result = self.controller.start_action("pta")
+        self._result(result)
+        return bool(result.get("ok"))
+
     @Slot()
     def stop(self):
         self._result(self.controller.stop())
@@ -1104,7 +1152,8 @@ class NativeModernGUI(WorkbenchController):
             if voice_bridge_ref[0] is not None:
                 voice_bridge_ref[0].sync_from_config(data)
 
-        config_editor = ConfigEditor(config_path, on_saved=on_config_saved)
+        config_editor = ConfigEditor(config_path, on_saved=on_config_saved,
+                                     platform_mode=self.platform_mode)
         voice_bridge = VoiceStudioBridge(config_path, solver=self.solver, config_editor=config_editor)
         voice_bridge_ref[0] = voice_bridge
 
@@ -1113,6 +1162,7 @@ class NativeModernGUI(WorkbenchController):
         engine.rootContext().setContextProperty("voiceStudio", voice_bridge)
         engine.rootContext().setContextProperty("workbench", bridge)
         engine.rootContext().setContextProperty("taskModel", bridge.task_model)
+        engine.rootContext().setContextProperty("uiPlatformMode", self.platform_mode)
         # Python signal handlers run whenever Qt returns to this timer's callback.
         pulse = QTimer()
         pulse.timeout.connect(lambda: None)

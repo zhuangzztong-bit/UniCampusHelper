@@ -21,8 +21,9 @@ ApplicationWindow {
     palette.highlight: Theme.accentFill
     palette.highlightedText: "white"
 
-    // 0: 课程任务 | 1: 我的音色 | 2: 运行日志 | 3: 系统配置
-    property int currentPage: 0
+    // 0: 课程任务 | 1: 我的音色 | 2: 运行日志 | 3: 系统配置 | 4: PTA
+    readonly property string platformMode: typeof uiPlatformMode !== "undefined" ? uiPlatformMode : "ucampus"
+    property int currentPage: window.platformMode === "pta" ? 2 : 0
     property string logLevelFilter: "all"
     readonly property int pageMargin: width < 1120 ? 20 : 28
     readonly property bool compactHeight: height < 730
@@ -42,7 +43,7 @@ ApplicationWindow {
         if (!returnToTasksWhenIdle || !appState || appState.busy) return
         returnToTasksWhenIdle = false
         // Leave stopped or failed runs available for inspection in the log.
-        if (appState.status === "就绪" && !appState.error) currentPage = 0
+        if (appState.status === "就绪" && !appState.error) currentPage = window.platformMode === "pta" ? 4 : 0
     }
     onAppStateChanged: finishProcessingNavigation()
 
@@ -136,6 +137,7 @@ ApplicationWindow {
                 // Primary Navigation (4 integrated workspaces)
                 NavItem {
                     objectName: "tasksPage"
+                    visible: window.platformMode === "ucampus"
                     Layout.fillWidth: true
                     text: "课程任务"
                     iconName: "list"
@@ -144,6 +146,7 @@ ApplicationWindow {
                 }
                 NavItem {
                     objectName: "voicePage"
+                    visible: window.platformMode === "ucampus"
                     Layout.fillWidth: true
                     text: "我的音色"
                     iconName: "waveform"
@@ -153,6 +156,15 @@ ApplicationWindow {
                     showDot: !voiceState.readyToUse && !!voiceState.hasProfile
                     dotColor: Theme.warning
                     onClicked: window.currentPage = 1
+                }
+                NavItem {
+                    objectName: "ptaPage"
+                    visible: window.platformMode === "pta"
+                    Layout.fillWidth: true
+                    text: "PTA 编程题"
+                    iconName: "page"
+                    selected: window.currentPage === 4
+                    onClicked: window.currentPage = 4
                 }
                 NavItem {
                     objectName: "logsPage"
@@ -175,6 +187,7 @@ ApplicationWindow {
                 Rectangle { Layout.fillWidth: true; height: 1; color: Theme.subtleLine; Layout.topMargin: 12; Layout.bottomMargin: 10 }
 
                 RowLayout {
+                    visible: window.platformMode === "ucampus"
                     Layout.fillWidth: true; Layout.leftMargin: 8; Layout.rightMargin: 8; Layout.bottomMargin: 6
                     UiText { text: "课程目录"; color: Theme.muted; font.pixelSize: 12; font.weight: Font.Medium; Layout.fillWidth: true }
                     UiText {
@@ -186,6 +199,7 @@ ApplicationWindow {
 
                 NavItem {
                     objectName: "allUnits"
+                    visible: window.platformMode === "ucampus"
                     Layout.fillWidth: true
                     text: "全部单元"
                     iconName: "layers"
@@ -196,6 +210,7 @@ ApplicationWindow {
 
                 ListView {
                     id: unitList; objectName: "unitList"
+                    visible: window.platformMode === "ucampus"
                     Layout.fillHeight: true; Layout.fillWidth: true; Layout.minimumHeight: 0
                     Layout.topMargin: 6; clip: true; spacing: 4; model: workbench.units
                     delegate: Button {
@@ -310,6 +325,7 @@ ApplicationWindow {
                         text: window.currentPage === 1 ? "我的音色工作室"
                             : window.currentPage === 2 ? "运行日志"
                             : window.currentPage === 3 ? "系统配置"
+                            : window.currentPage === 4 ? "PTA 编程题"
                             : workbench.activeUnit === "all" ? "全部课程任务" : workbench.activeUnit
                         font.pixelSize: window.compactHeight ? 24 : 27
                         font.weight: Font.DemiBold
@@ -320,6 +336,7 @@ ApplicationWindow {
                         text: window.currentPage === 0 ? (summary.unitTitle || "集中管理课程扫描、勾选筛选与自动答题")
                             : window.currentPage === 1 ? "录入个人声音样本，本地神经音色克隆流畅完成口语及配音题"
                             : window.currentPage === 2 ? "实时追踪扫描、语音克隆、答题与服务器进度核验事件"
+                            : window.currentPage === 4 ? "登录后自动识别编程题考试，使用 Python3 逐题作答并读取平台判分"
                             : "管理 U 校园账号、大模型 API、语音及浏览器运行参数"
                         color: Theme.muted; font.pixelSize: 12; Layout.fillWidth: true
                     }
@@ -330,7 +347,7 @@ ApplicationWindow {
                     Layout.fillWidth: false
                     Layout.preferredWidth: window.width < 1120 ? 320 : 386
                     Layout.minimumWidth: 312; Layout.maximumWidth: Layout.preferredWidth
-                    account: window.appState.account || ""
+                    account: window.platformMode === "pta" ? "PTA" : (window.appState.account || "")
                     model: window.appState.model || ""
                     status: window.appState.status || ""
                     apiStatus: window.appState.apiStatus || ""
@@ -339,7 +356,7 @@ ApplicationWindow {
                     busy: window.busy
                     ready: !!window.appState.ready
                     hasError: !!window.appState.error
-                    voiceActive: !!voiceState.readyToUse
+                    voiceActive: window.platformMode === "ucampus" && !!voiceState.readyToUse
                     voiceLabel: voiceState.readyToUse ? "我的音色" : voiceState.hasProfile ? "音色未开" : ""
                     onVoiceClicked: window.currentPage = 1
                 }
@@ -675,6 +692,40 @@ ApplicationWindow {
                 Layout.fillHeight: true
                 Layout.minimumHeight: 0
                 Layout.bottomMargin: window.busy ? 0 : 16
+            }
+
+            Rectangle {
+                objectName: "ptaSurface"
+                visible: window.currentPage === 4
+                Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 0
+                Layout.bottomMargin: window.busy ? 0 : 16
+                color: Theme.surface; radius: 12; border.width: 1; border.color: Theme.line
+
+                ColumnLayout {
+                    anchors.fill: parent; anchors.margins: 28; spacing: 18
+                    UiText { text: "自动处理编程题"; font.pixelSize: 16; font.weight: Font.DemiBold }
+                    UiText {
+                        text: "程序会使用保存的 PTA 账号密码自动登录；如需验证码，请在浏览器中完成。若有多个考试，请进入要处理的那一套。"
+                        Layout.fillWidth: true; wrapMode: Text.Wrap; color: Theme.secondary
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 12
+                        ActionButton {
+                            objectName: "startPta"; text: "重新扫描当前考试"
+                            iconName: "play"; primary: true
+                            enabled: window.appState.ready && !window.busy
+                            onClicked: {
+                                if (workbench.startPta()) window.currentPage = 2
+                            }
+                        }
+                        UiText {
+                            text: window.busy ? "正在处理，进度与判分请查看运行日志。" : "可在浏览器中进入另一套考试后重新扫描。"
+                            color: Theme.muted; font.pixelSize: 12
+                            Layout.fillWidth: true; wrapMode: Text.Wrap
+                        }
+                    }
+                    Item { Layout.fillHeight: true }
+                }
             }
 
             // Bottom Execution Dock (Tasks Page OR anytime a batch run is active)
