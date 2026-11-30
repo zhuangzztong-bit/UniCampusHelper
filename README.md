@@ -92,3 +92,10 @@ UniCampusHelper/
 - `config.json`、`config.backup-*.json`、`logs/`、`voice_profiles/` 均已写入 `.gitignore`，发布或推送代码前请再次确认未包含个人账号、密码、API Key 或录音样本。
 - 日志会隐藏已知配置凭据和常见认证参数。`config.json` 含明文凭据，请保存在本机。
 - 本项目仅供学习交流与前端自动化技术研究使用，请遵守所在院校及平台的相关规定。
+
+## 技术路径（Architecture & Technical Path）
+
+- **桌面端交互层**：基于 `PySide6` / `Qt Quick` 构建纸墨浅色系桌面工作台，隔离任务队列状态展示与后台执行线程。
+- **浏览器状态机驱动**：通过 Selenium 接管本地 Chrome/Edge 会话，分别针对新版 `ipublish (course-v3)` 与旧版 `ucontent` 架构维护独立的 DOM 探测、可滚动祖先容器唤醒与 AntD Portal 浮层回读校验逻辑。
+- **平台真实记录对账**：直连课程目录与子题组学习记录接口，以服务端计分状态为唯一真相源，规避本地缓存或历史按钮造成的「假完成」。
+- **多模态本地推理与合成**：集成 `Whisper` 本地听力/视频转写、`Edge-TTS` 与 `OpenVoice V2` 本地音色克隆，以及带词形/唯一剩余词三级对齐的 LLM 严格词库防错校验链路。
