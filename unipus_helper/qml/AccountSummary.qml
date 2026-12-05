@@ -17,36 +17,30 @@ Rectangle {
     property string voiceLabel: ""
     signal voiceClicked()
 
-    implicitHeight: 72
+    implicitHeight: 56
     radius: 10
     color: Theme.surface
     border.width: 1
-    border.color: identity.hasError ? Theme.errorLine : Theme.line
+    border.color: identity.hasError ? Theme.errorLine : Theme.subtleLine
 
     RowLayout {
         anchors.fill: parent
-        anchors.leftMargin: 12; anchors.rightMargin: 14; anchors.topMargin: 10; anchors.bottomMargin: 10
-        spacing: 12
+        anchors.leftMargin: 12; anchors.rightMargin: 14; anchors.topMargin: 8; anchors.bottomMargin: 8
+        spacing: 10
 
-        Rectangle {
-            width: 34; height: 34; radius: 8
-            color: Theme.navigation
-            border.width: 1
-            border.color: Theme.selectionLine
-            Icon { name: "account"; anchors.centerIn: parent; width: 18; height: 18 }
-        }
+        Icon { name: "account"; Layout.preferredWidth: 16; Layout.preferredHeight: 16 }
 
         ColumnLayout {
-            Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 5
+            Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 3
 
             RowLayout {
                 Layout.fillWidth: true; spacing: 8
-                UiText { text: "账号"; font.pixelSize: 12; color: Theme.muted; Layout.preferredWidth: 26 }
+                UiText { text: "账号"; font.pixelSize: 11; color: Theme.muted; Layout.preferredWidth: 24 }
                 UiText {
                     objectName: "accountName"
                     text: identity.account
                     mono: true
-                    font.pixelSize: 13
+                    font.pixelSize: 12
                     font.weight: Font.Medium
                     Layout.fillWidth: true; Layout.minimumWidth: 0
                 }
@@ -73,7 +67,7 @@ Rectangle {
 
             RowLayout {
                 Layout.fillWidth: true; spacing: 8
-                UiText { text: "模型"; font.pixelSize: 12; color: Theme.muted; Layout.preferredWidth: 26 }
+                UiText { text: "模型"; font.pixelSize: 11; color: Theme.muted; Layout.preferredWidth: 24 }
                 UiText {
                     id: modelText; objectName: "modelName"
                     text: identity.model
@@ -88,9 +82,9 @@ Rectangle {
                 }
                 Rectangle {
                     visible: identity.voiceLabel !== ""
-                    implicitWidth: voiceRow.implicitWidth + 12
-                    implicitHeight: 20
-                    radius: 10
+                    implicitWidth: voiceRow.implicitWidth + 10
+                    implicitHeight: 19
+                    radius: 9
                     color: identity.voiceActive ? Theme.successSurface : Theme.raised
                     border.width: 1
                     border.color: identity.voiceActive ? Theme.successLine : Theme.line

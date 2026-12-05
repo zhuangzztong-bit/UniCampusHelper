@@ -7942,7 +7942,12 @@ class PublishTaskScope:
                     if (fallbackCand) {
                         anchor = fallbackCand;
                     } else if (arguments[2] || !anchor || !find(anchor) || exactMatches.length > 1) {
-                        return {error: '无法唯一匹配当前任务的完整小节标题'};
+                        const diag = 'anchor=' + (anchor || '')
+                            + ', path=' + expected.join('>')
+                            + ', h=' + headings.length
+                            + ', m=' + exactMatches.length + '/' + subseqMatches.length + '/' + trailMatches.length + '/' + suffixMatches.length
+                            + ', sample=' + headings.slice(0, 6).map(h => normalize(h.innerText || h.textContent).slice(0, 24)).join('|');
+                        return {error: '无法唯一匹配当前任务的完整小节标题（' + diag + '）'};
                     }
                 }
             } else if (!anchor || !find(anchor)) {
@@ -8328,8 +8333,31 @@ class PublishQuestionParser:
                 return self._parse_fill_blanks(group, start_number)
             if directions is None:
                 directions = self.group_direction(group)
-            change_form = bool(self.WORD_FORM_CHANGE.search(directions)
-                               and not self.WORD_FORM_UNCHANGED.search(directions))
+            check_text = directions or ''
+            try:
+                prev_text = self.driver.execute_script("""
+                    const g = arguments[0];
+                    const block = g.closest('[data-lexical-node-type="question-block"]') || g;
+                    const out = [];
+                    let cur = block.previousElementSibling;
+                    let steps = 0;
+                    while (cur && steps < 4) {
+                        if (cur.matches && cur.matches('h1,h2,h3,h4,h5,h6,[data-ipublish-question-group-type],[data-lexical-node-type="question-block"]')) break;
+                        const t = (cur.innerText || cur.textContent || '').replace(/\\s+/g, ' ').trim();
+                        if (t) out.unshift(t);
+                        cur = cur.previousElementSibling;
+                        steps++;
+                    }
+                    return out.join(' ');
+                """, group) or ''
+                if prev_text:
+                    check_text = f"{prev_text}\n{check_text}".strip()
+            except Exception:
+                pass
+            change_form = bool(self.WORD_FORM_CHANGE.search(check_text)
+                               and not self.WORD_FORM_UNCHANGED.search(check_text))
+            if not change_form and re.search(r'\bcomplete\s+the\s+sentences\s+with\s+the\s+correct\b', check_text, re.I):
+                change_form = True
             return self._parse_fill_blanks(group, start_number, directions=directions,
                                            strict_word_bank=not change_form)
         if kind == 'dropdown':
@@ -8385,6 +8413,22 @@ class PublishQuestionParser:
                 options=options,
                 group=group,
             ))
+        if not questions and nodes:
+            try:
+                diag = self.driver.execute_script("""
+                    const g = arguments[0], nodes = arguments[1] || [];
+                    const first = nodes[0] || g;
+                    return {
+                        nodeCount: nodes.length,
+                        strongList: g.querySelectorAll('[class*="strongListView"]').length,
+                        strongItem: g.querySelectorAll('[class*="strongItem"]').length,
+                        checkboxes: g.querySelectorAll('input[type="checkbox"], [role="checkbox"], [class*="checkbox"], [class*="option"]').length,
+                        html: (first.outerHTML || '').replace(/\\s+/g, ' ').slice(0, 360),
+                    };
+                """, group, nodes) or {}
+                print(f"    [选择题解析诊断] group_type={group_type}, diag={diag}")
+            except Exception:
+                pass
         return questions
 
     def _parse_record(self, group, start_number: int, group_type: str = '') -> List[Question]:
@@ -8512,17 +8556,25 @@ class PublishQuestionParser:
             if not text:
                 continue
             options = self._banked_options(node)
+            inputs = self._blank_inputs(node)
+            has_split_phrase = any(re.search(r'…|\.{2,}', str(opt or '')) for opt in options)
+            effective_strict = (
+                strict_word_bank
+                and bool(options)
+                and not has_split_phrase
+                and not (inputs and len(inputs) > len(options))
+            )
             questions.append(Question(
                 number=start_number + len(questions),
                 text=text,
                 q_type=QuestionType.DROPDOWN_SELECT if dropdown else QuestionType.FILL_IN,
                 element=node,
-                inputs=self._blank_inputs(node),
+                inputs=inputs,
                 banked_options=options,
                 group=group,
                 blank_count=len(node.find_elements(By.CSS_SELECTOR, 'span[data-dig-empty-id]')),
                 directions=directions,
-                strict_word_bank=strict_word_bank and bool(options),
+                strict_word_bank=effective_strict,
             ))
         return questions
 
@@ -9157,6 +9209,13 @@ class PublishAnswerExecutor(AnswerExecutor):
         answers = self._parse_banked_answer(answer, len(q.inputs))
         if q.strict_word_bank:
             bank = list(q.banked_options or [])
+            split_bank = list(bank)
+            for item in bank:
+                if re.search(r'…|\.{2,}', str(item or '')):
+                    for part in re.split(r'\s*(?:…|\.{2,})\s*', str(item)):
+                        part = part.strip()
+                        if part and part not in split_bank:
+                            split_bank.append(part)
             def _clean_w(s: str) -> str:
                 return re.sub(r'^[\s\W_]+|[\s\W_]+$', '', str(s or '')).strip()
             def _stem(s: str) -> str:
@@ -9169,16 +9228,16 @@ class PublishAnswerExecutor(AnswerExecutor):
 
             unmatched_indices = []
             for index, value in enumerate(answers):
-                if value in bank:
+                if value in split_bank:
                     continue
                 cleaned = _clean_w(value)
-                matches = [w for w in bank if _clean_w(w).casefold() == cleaned.casefold()]
+                matches = [w for w in split_bank if _clean_w(w).casefold() == cleaned.casefold()]
                 if len(matches) == 1:
                     answers[index] = matches[0]
                     continue
                 # 词形/词干唯一匹配（如 flourish -> flourishing / flourishes）
                 v_stem = _stem(cleaned)
-                stem_matches = [w for w in bank if v_stem and _stem(w) == v_stem]
+                stem_matches = [w for w in split_bank if v_stem and _stem(w) == v_stem]
                 if len(stem_matches) == 1:
                     answers[index] = stem_matches[0]
                     print(f"\t空{index + 1}: 词形自动对齐词库 '{value}' -> '{stem_matches[0]}'")
@@ -13264,6 +13323,35 @@ class AISolver:
                         return triggered
         return triggered
 
+    def _publish_expand_collapsibles(self) -> bool:
+        """展开当前任务范围内的折叠面板（避开答案解析区），让隐藏的阅读文本与视频得以挂载。"""
+        try:
+            with self._publish_scan_nodes('[data-lexical-node-type="collapsible-head"], .ant-collapse-header') as heads:
+                for head in (heads or []):
+                    try:
+                        in_analysis = self.driver.execute_script(
+                            'return !!arguments[0].closest("[class*=\\"q-answer-and-analysis\\"]");', head)
+                        if in_analysis:
+                            continue
+                        is_collapsed = self.driver.execute_script('''
+                            const h = arguments[0], p = h.parentElement;
+                            if (!p) return false;
+                            const c = p.querySelector('[data-lexical-node-type="collapsible-content"], .ant-collapse-content');
+                            if (!c) return false;
+                            const s = getComputedStyle(c);
+                            return c.hasAttribute('hidden') || s.display === 'none' || s.contentVisibility === 'hidden'
+                                || c.classList.contains('ant-collapse-content-inactive');
+                        ''', head)
+                        if is_collapsed:
+                            WebDriverHelper.safe_click(self.driver, head)
+                            if self.stop_requested.wait(0.35):
+                                return False
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        return True
+
     def _publish_read_task(self) -> Optional[tuple[int, List[str]]]:
         """浏览任务正文，返回已浏览数量和题组加载后可再次查找的阅读标题。"""
         task_ref = getattr(self, '_current_directory_task', None) or {}
@@ -13290,39 +13378,23 @@ class AISolver:
             '[data-ipublish-question-group-type="rich_text_read_group"] p, '
             '[data-ipublish-question-group-type="rich_text_read_group"]'
         )
+        # 进入阅读前再次清理可能滞后弹出的「本单元学习规则」弹窗，避免遮罩盖住阅读区块导致不上报
+        if self.publish_executor.dismiss_rules_popup():
+            if self.stop_requested.wait(0.35):
+                return None
+        elif missing_titles:
+            if self.stop_requested.wait(0.8):
+                return None
+            self.publish_executor.dismiss_rules_popup()
+
         # 展开当前任务范围内的阅读折叠面板（包括题组内 Writing skill 的范文/参考材料，但避开答案解析区）
-        try:
-            with self._publish_scan_nodes('[data-lexical-node-type="collapsible-head"], .ant-collapse-header') as heads:
-                for head in (heads or []):
-                    try:
-                        in_analysis = self.driver.execute_script(
-                            'return !!arguments[0].closest("[class*=\\"q-answer-and-analysis\\"]");', head)
-                        if in_analysis:
-                            continue
-                        is_collapsed = self.driver.execute_script('''
-                            const h = arguments[0], p = h.parentElement;
-                            if (!p) return false;
-                            const c = p.querySelector('[data-lexical-node-type="collapsible-content"], .ant-collapse-content');
-                            if (!c) return false;
-                            const s = getComputedStyle(c);
-                            return c.hasAttribute('hidden') || s.display === 'none' || s.contentVisibility === 'hidden'
-                                || c.classList.contains('ant-collapse-content-inactive');
-                        ''', head)
-                        if is_collapsed:
-                            WebDriverHelper.safe_click(self.driver, head)
-                            if self.stop_requested.wait(0.35):
-                                return None
-                    except Exception:
-                        continue
-        except Exception:
-            pass
+        if not self._publish_expand_collapsibles():
+            return None
 
         visited_lists = self._publish_read_record_lists(missing_titles)
         if self._should_stop():
             return None
         missing_titles = [title for title in missing_titles if title not in visited_lists]
-        if visited_lists and not missing_titles:
-            return len(visited_lists), []
 
         read_groups = '[data-ipublish-question-group-type="rich_text_read_group"]'
         jingdu_triggered = 0
@@ -13391,53 +13463,164 @@ class AISolver:
         print("    课件页面仍处于隐藏状态，无法补读，请恢复浏览器窗口后重试")
         return False
 
+    @staticmethod
+    def _publish_read_title_needles(title: str) -> List[str]:
+        """为缺失阅读项生成由精确到宽泛的匹配词头，兼容含音标编码的生词标题。"""
+        base = re.sub(r'\s+', ' ', str(title or '')).strip()
+        if not base:
+            return []
+        candidates: List[str] = []
+
+        def _add(text: str, min_len: int = 1) -> None:
+            norm = re.sub(r'\s+', ' ', text).strip()[:32].casefold()
+            if len(norm) >= min_len and norm not in candidates:
+                candidates.append(norm)
+
+        _add(base)
+        no_phonetic = re.sub(r'/[^/]{1,40}/', ' ', base)
+        _add(no_phonetic, min_len=4)
+        stripped_prefix = re.sub(
+            r'^(?:new\s+words?|expressions?|useful\s+expressions?|words?\s+and\s+expressions?)\s*[:：\-]?\s*',
+            '',
+            no_phonetic,
+            flags=re.IGNORECASE,
+        ).strip()
+        if stripped_prefix and stripped_prefix.casefold() != no_phonetic.casefold():
+            _add(stripped_prefix, min_len=4)
+            first_word = re.sub(r'\s+(?:n|v|vt|vi|adj|adv|prep|conj|pron|num|art|interj)\.$', '', stripped_prefix, flags=re.IGNORECASE).strip()
+            _add(first_word, min_len=4)
+        return candidates
+
     def _publish_read_record_lists(self, titles: List[str]) -> set[str]:
-        """学习记录以整个带锚点的列表为单位，条目文字用于定位它所属的列表。"""
+        """学习记录按带 data-lexical-node-anchor 的阅读块（ul/ol/p/base-paragraph）统计，逐一定位并完成进场+离场阅读。"""
         visited = set()
         if not titles:
             return visited
-        selector = 'ul[data-lexical-node-anchor], ol[data-lexical-node-anchor]'
+        title_needles = [[title, self._publish_read_title_needles(title)] for title in titles]
+        selector = (
+            'ul[data-lexical-node-anchor], ol[data-lexical-node-anchor], '
+            'table[data-lexical-node-anchor], '
+            '[data-lexical-node-type="table"][data-lexical-node-anchor], '
+            'p[data-lexical-node-anchor], '
+            '[data-lexical-node-type="base-paragraph"][data-lexical-node-anchor], '
+            '[data-lexical-node-type="highlight-block"][data-lexical-node-anchor]'
+        )
         with self._publish_scan_nodes(selector) as blocks:
             if not blocks:
                 return visited
             try:
                 matches = self.driver.execute_script(r"""
-                    const [titles, blocks] = arguments;
-                    const clean = text => text.replace(/\s+/g, ' ').trim().toLowerCase();
-                    const lists = blocks.filter(block => block.getClientRects().length).map(block => ({
-                        anchor: block.dataset.lexicalNodeAnchor,
-                        items: [...block.children].filter(child => child.tagName === 'LI')
-                            .map(child => clean(child.innerText)),
-                    }));
-                    return titles.flatMap(title => {
-                        const needle = clean(title);
-                        const matching = lists.filter(list => list.items.some(text => text.startsWith(needle)));
-                        return matching.length === 1 ? [[title, matching[0].anchor]] : [];
+                    const [titleNeedles, blocks] = arguments;
+                    const clean = text => (text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    const nodes = blocks
+                        .filter(block => block.getClientRects().length && !block.closest('[data-ipublish-question-group-type]'))
+                        .map(block => {
+                            const isList = block.matches('ul, ol');
+                            const items = isList
+                                ? [...block.children].filter(child => child.tagName === 'LI').map(child => clean(child.innerText || child.textContent))
+                                : [clean(block.innerText || block.textContent)];
+                            const outerContainer = block.closest('table[data-lexical-node-anchor], ul[data-lexical-node-anchor], ol[data-lexical-node-anchor], [data-lexical-node-type="table"][data-lexical-node-anchor]');
+                            const target = outerContainer || block;
+                            return {
+                                anchor: target.dataset.lexicalNodeAnchor,
+                                tag: target.tagName,
+                                items: items.filter(Boolean),
+                            };
+                        });
+                    return titleNeedles.flatMap(([title, needles]) => {
+                        for (const needle of needles) {
+                            const matching = nodes.filter(node => node.items.some(text => text.startsWith(needle) || text.includes(needle)));
+                            const uniq = [];
+                            const seen = new Set();
+                            for (const m of matching) {
+                                if (m.anchor && !seen.has(m.anchor)) { seen.add(m.anchor); uniq.push(m); }
+                            }
+                            if (uniq.length === 1) return [[title, uniq[0].anchor, uniq[0].tag]];
+                        }
+                        return [];
                     });
-                """, titles, blocks)
+                """, title_needles, blocks)
             except StaleElementReferenceException:
-                print("    阅读列表已重新加载，改为重新扫描正文")
+                print("    阅读区块已重新加载，改为重新扫描正文")
                 return visited
-            for title, anchor in matches:
+            for title, anchor, tag in matches:
                 if self._should_stop():
                     break
                 try:
                     if self._publish_scroll_record_list(anchor):
-                        print(f"    已滚过阅读列表「{title}」［{anchor}］，等待平台记录复核")
+                        print(f"    已滚过阅读区块<{tag}>「{title}」［{anchor}］，等待平台记录复核")
                         visited.add(title)
                 except WebDriverException as exc:
                     detail = (exc.msg or type(exc).__name__).splitlines()[0][:120]
-                    print(f"    阅读列表「{title}」［{anchor}］加载变化或滚动失败：{detail}")
+                    print(f"    阅读区块「{title}」［{anchor}］加载变化或滚动失败：{detail}")
         return visited
 
+    # 平台按阅读时长核定正文是否读完：实测约每 18~22 个字符需要 1 秒。
+    # 只停留 3.5 秒时，列表/折叠块（尤其词汇表）会返回 data:false，进度永远不上报。
+    READING_DWELL_CHARS_PER_SECOND = 18.0
+    READING_DWELL_MIN_SECONDS = 6.0
+    READING_DWELL_MAX_SECONDS = 300.0
+
+    @classmethod
+    def _publish_reading_dwell_seconds(cls, text_length: int) -> float:
+        try:
+            chars = max(0, int(text_length or 0))
+        except (TypeError, ValueError):
+            chars = 0
+        return max(cls.READING_DWELL_MIN_SECONDS,
+                   min(cls.READING_DWELL_MAX_SECONDS,
+                       chars / cls.READING_DWELL_CHARS_PER_SECOND))
+
+    def _publish_read_target_info(self, key: str) -> Optional[dict]:
+        """读取锚点对应的平台阅读节点信息；折叠块取外层容器，按整块字数计时。"""
+        try:
+            return self.driver.execute_script(r"""
+                const key = arguments[0];
+                const leaf = document.getElementById(key)
+                    || document.querySelector('[data-lexical-node-anchor="' + CSS.escape(key) + '"]');
+                if (!leaf) return null;
+                document.querySelectorAll('[data-uc-read-target]').forEach(
+                    el => el.removeAttribute('data-uc-read-target'));
+                const block = leaf.closest('[data-lexical-node-type="collapsible-block"]') || leaf;
+                block.setAttribute('data-uc-read-target', '1');
+                const rect = block.getBoundingClientRect();
+                const text = (block.innerText || block.textContent || '').replace(/\s+/g, ' ').trim();
+                return {
+                    key: block.id || block.getAttribute('data-lexical-node-anchor') || key,
+                    tag: block.tagName,
+                    type: block.getAttribute('data-lexical-node-type') || '',
+                    chars: text.length,
+                    height: Math.round(rect.height),
+                };
+            """, key) or None
+        except Exception:
+            return None
+
     def _publish_scroll_record_list(self, anchor: str) -> bool:
-        """让列表在实际滚动容器中停留，待播放器开始计时后滚离视口。"""
-        scroll_list_js = """
-            const [anchor, documentUrl, leave] = arguments;
-            if (location.href.split('#')[0] !== documentUrl || document.visibilityState !== 'visible')
-                return {reason: '课件已切换或隐藏'};
-            const block = document.querySelector('[data-lexical-node-anchor="' + CSS.escape(anchor) + '"]');
-            if (!block?.matches('ul, ol')) return {reason: '列表锚点已失效'};
+        """按平台阅读时长停留并彻底离场上报，长折叠块会自动补足滚动空间。"""
+        scroll_list_js = r"""
+            const [anchor, documentUrl, phase] = arguments;
+            if (phase === 'cleanup') {
+                if (window.__uc_read_scroll_pad__ && window.__uc_read_scroll_pad__.el) {
+                    window.__uc_read_scroll_pad__.el.style.paddingBottom =
+                        window.__uc_read_scroll_pad__.value || '';
+                }
+                window.__uc_read_scroll_pad__ = null;
+                document.querySelectorAll('[data-uc-read-target]').forEach(
+                    el => el.removeAttribute('data-uc-read-target'));
+                return {ok: true};
+            }
+            if (location.href.split('#')[0] !== documentUrl)
+                return {reason: '课件地址已切换', code: 'url_changed'};
+            if (document.visibilityState !== 'visible')
+                return {reason: '课件窗口处于隐藏状态', code: 'hidden'};
+            let block = document.querySelector('[data-uc-read-target="1"]');
+            if (!block) {
+                const leaf = document.getElementById(anchor)
+                    || document.querySelector('[data-lexical-node-anchor="' + CSS.escape(anchor) + '"]');
+                block = leaf ? (leaf.closest('[data-lexical-node-type="collapsible-block"]') || leaf) : null;
+            }
+            if (!block) return {reason: '阅读区块锚点已失效'};
             const root = document.scrollingElement;
             let scroll = block.parentElement;
             while (scroll && scroll !== root) {
@@ -13446,41 +13629,121 @@ class AISolver:
                 scroll = scroll.parentElement;
             }
             scroll = scroll || root;
-            const maxTop = scroll.scrollHeight - scroll.clientHeight;
-            if (!leave) {
+            const bounds = () => {
+                const cr = scroll.getBoundingClientRect();
+                const top = scroll === root ? 0 : Math.max(0, cr.top + scroll.clientTop);
+                const bottom = scroll === root ? innerHeight : Math.min(innerHeight, top + scroll.clientHeight);
+                return {top, bottom};
+            };
+            const bumpScrollRange = want => {
+                let maxTop = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+                if (want <= maxTop) return maxTop;
+                if (!window.__uc_read_scroll_pad__) {
+                    window.__uc_read_scroll_pad__ = {el: scroll, value: scroll.style.paddingBottom || ''};
+                }
+                const base = parseFloat(getComputedStyle(scroll).paddingBottom) || 0;
+                scroll.style.paddingBottom = (base + (want - maxTop) + 160) + 'px';
+                return Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+            };
+            if (phase === 'enter') {
+                const maxTop = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
                 const before = scroll.scrollTop;
-                block.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
-                if (scroll.scrollTop === before && maxTop > 0) scroll.scrollTop += before > 0 ? -1 : 1;
+                const rect = block.getBoundingClientRect();
+                const tall = rect.height > scroll.clientHeight * 0.75;
+                block.scrollIntoView({block: tall ? 'start' : 'center', inline: 'nearest', behavior: 'instant'});
+                if (scroll.scrollTop === before && maxTop > 0) scroll.scrollTop += before > 0 ? -2 : 2;
+                try { scroll.dispatchEvent(new Event('scroll', {bubbles: true})); } catch (e) {}
+                try { window.dispatchEvent(new Event('scroll')); } catch (e) {}
+                const edge = bounds();
+                const now = block.getBoundingClientRect();
+                return now.height > 0 && now.bottom > edge.top && now.top < edge.bottom
+                    ? {element: block, chars: (block.innerText || block.textContent || '').length}
+                    : {reason: '阅读区块未进入阅读视口'};
             }
-            const container = scroll.getBoundingClientRect();
-            const top = scroll === root ? 0 : Math.max(0, container.top + scroll.clientTop);
-            const bottom = scroll === root ? innerHeight : Math.min(innerHeight, top + scroll.clientHeight);
-            const rect = block.getBoundingClientRect();
-            if (!leave) return rect.height > 0 && rect.bottom > top && rect.top < bottom
-                ? {element: block} : {reason: '列表未进入阅读视口'};
-            const after = scroll.scrollTop + Math.ceil(rect.bottom - top + 4);
-            const before = scroll.scrollTop + Math.floor(rect.top - bottom - 4);
-            if (rect.bottom > top && rect.top < bottom) {
-                if (after <= maxTop) scroll.scrollTo({top: after, behavior: 'instant'});
-                else if (before >= 0) scroll.scrollTo({top: before, behavior: 'instant'});
+            if (phase === 'nudge') {
+                const edge = bounds();
+                const rect = block.getBoundingClientRect();
+                // 只在区块仍留在视口内的前提下做微调，制造真实 scroll 事件但不提前离场。
+                scroll.scrollTop = Math.max(0, scroll.scrollTop + (edge.bottom - rect.bottom > 8 ? 1 : -1));
+            } else if (phase === 'leave') {
+                const edge = bounds();
+                const rect = block.getBoundingClientRect();
+                const blockTop = scroll.scrollTop + rect.top - edge.top;
+                const want = blockTop + rect.height + Math.max(120, scroll.clientHeight * 0.35);
+                const maxTop = bumpScrollRange(want);
+                scroll.scrollTo({top: Math.min(maxTop, want), behavior: 'instant'});
             }
+            try { scroll.dispatchEvent(new Event('scroll', {bubbles: true})); } catch (e) {}
+            try { window.dispatchEvent(new Event('scroll')); } catch (e) {}
+            const edge = bounds();
             const final = block.getBoundingClientRect();
-            const exited = final.bottom <= top || final.top >= bottom;
-            return {exited, reason: exited ? '' : '阅读容器没有足够空间滚出列表'};
+            const exited = final.bottom <= edge.top + 2 || final.top >= edge.bottom - 2;
+            return {exited, reason: exited ? '' : '阅读容器没有足够空间滚出区块'};
         """
         document_url = self._publish_scope.document_url
-        shown = self.driver.execute_script(scroll_list_js, anchor, document_url, False)
-        if not shown.get('element'):
-            print(f"    阅读列表［{anchor}］：{shown['reason']}")
-            return False
-        ActionChains(self.driver).move_to_element(shown['element']).perform()
-        if self.stop_requested.wait(2.25):
-            return False
-        left = self.driver.execute_script(scroll_list_js, anchor, document_url, True)
-        if not left.get('exited'):
-            print(f"    阅读列表［{anchor}］：{left['reason']}")
-            return False
-        return not self.stop_requested.wait(2.25)
+        info = None
+        try:
+            # 每次滚动阅读块前确认外层无滞后弹出的「本单元学习规则」弹窗，关闭后再切回内容 iframe
+            try:
+                if self.publish_executor.dismiss_rules_popup():
+                    self.stop_requested.wait(0.25)
+                PublishFrameContext(self.driver).enter()
+            except Exception:
+                pass
+            info = self._publish_read_target_info(anchor)
+            if not info:
+                print(f"    阅读区块［{anchor}］：正文节点未挂载，跳过本轮")
+                return False
+            dwell = self._publish_reading_dwell_seconds(info.get('chars'))
+            print(f"    阅读区块「{anchor}」按平台阅读时长停留 {dwell:.0f}s"
+                  f"（{info.get('chars')} 字符，{info.get('type') or info.get('tag')}）")
+            shown = self.driver.execute_script(scroll_list_js, anchor, document_url, 'enter')
+            if shown.get('code') == 'hidden' and self._publish_ensure_reader_visible():
+                shown = self.driver.execute_script(scroll_list_js, anchor, document_url, 'enter')
+            if not shown.get('element'):
+                print(f"    阅读区块［{anchor}］：{shown.get('reason') or '未进入阅读视口'}")
+                return False
+            # 必须制造真实有位移的原生指针移动，避免相邻阅读块都滚到视口中央导致坐标不变、不触发 mousemove
+            try:
+                (
+                    ActionChains(self.driver)
+                    .move_to_element_with_offset(shown['element'], 6, 6)
+                    .move_by_offset(20, 8)
+                    .move_by_offset(-12, 4)
+                    .perform()
+                )
+            except Exception:
+                try:
+                    ActionChains(self.driver).move_to_element(shown['element']).perform()
+                except Exception:
+                    pass
+            deadline = time.monotonic() + dwell
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if self.stop_requested.wait(min(2.4, remaining)):
+                    return False
+                try:
+                    self.driver.execute_script(scroll_list_js, anchor, document_url, 'nudge')
+                except Exception:
+                    pass
+            left = self.driver.execute_script(scroll_list_js, anchor, document_url, 'leave')
+            if left.get('code') == 'hidden' and self._publish_ensure_reader_visible():
+                left = self.driver.execute_script(scroll_list_js, anchor, document_url, 'leave')
+            if not left.get('exited'):
+                print(f"    阅读区块［{anchor}］：{left.get('reason') or '未能滚出阅读视口'}")
+                return False
+            if self.stop_requested.wait(2.35):
+                return False
+            # 跨过 2000ms 节流窗口后再补一次微调滚动，确保 leaveNodes 回调在非节流态下 100% 执行并上报
+            self.driver.execute_script(scroll_list_js, anchor, document_url, 'nudge')
+            return not self.stop_requested.wait(2.35)
+        finally:
+            try:
+                self.driver.execute_script(scroll_list_js, anchor, document_url, 'cleanup')
+            except Exception:
+                pass
 
     def _publish_open_missing_read_items(self, missing_titles: List[str]) -> None:
         """针对平台学习记录里明确缺失的阅读子项（含 text 文本卡片/外部范文链接/PDF），精准定位并触发阅读上报。"""
@@ -13489,7 +13752,7 @@ class AISolver:
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
                 return
-            for title in missing_titles[:4]:
+            for title in missing_titles[:12]:
                 if self._should_stop():
                     return
                 if '精读' in title:
@@ -13498,22 +13761,27 @@ class AISolver:
                             continue
                     except Exception:
                         pass
-                needle = re.sub(r'\s+', ' ', title).strip()[:32].casefold()
-                if not needle:
+                needles = self._publish_read_title_needles(title)
+                if not needles:
                     continue
                 try:
                     hit = self.driver.execute_script("""
-                        const needle = arguments[0];
+                        const needles = arguments[0];
                         const clean = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
                         let best = null, bestLen = 1e9;
-                        for (const el of document.querySelectorAll('a, button, p, div, span, li, section, h1, h2, h3, h4')) {
-                            if (!el.getClientRects || !el.getClientRects().length) continue;
-                            const txt = clean(el.innerText || el.textContent);
-                            if (!txt || !txt.includes(needle)) continue;
-                            if (txt.length < bestLen) {
-                                best = el;
-                                bestLen = txt.length;
+                        for (const needle of needles) {
+                            best = null;
+                            bestLen = 1e9;
+                            for (const el of document.querySelectorAll('a, button, p, div, span, li, section, h1, h2, h3, h4')) {
+                                if (!el.getClientRects || !el.getClientRects().length) continue;
+                                const txt = clean(el.innerText || el.textContent);
+                                if (!txt || !txt.includes(needle)) continue;
+                                if (txt.length < bestLen) {
+                                    best = el;
+                                    bestLen = txt.length;
+                                }
                             }
+                            if (best) break;
                         }
                         if (!best) return null;
                         best.scrollIntoView({block: 'center', behavior: 'instant'});
@@ -13534,7 +13802,7 @@ class AISolver:
                             href: clickTarget && clickTarget.getAttribute ? (clickTarget.getAttribute('href') || '') : '',
                             nodeType: (clickTarget || best).getAttribute ? ((clickTarget || best).getAttribute('data-lexical-node-type') || '') : '',
                         };
-                    """, needle)
+                    """, needles)
                     if not hit:
                         print(f"    未在正文找到缺失阅读项「{title[:36]}」的匹配元素")
                         continue
@@ -13691,8 +13959,13 @@ class AISolver:
                     ''', node, block, frac)
                 except Exception:
                     continue
+                # 原生有位移鼠标交互激活真实用户态
+                try:
+                    ActionChains(self.driver).move_to_element_with_offset(node, 4, 4).move_by_offset(14, 5).perform()
+                except Exception:
+                    pass
                 # 必须 >= 2.2s，确保突破 ln.A.subscribe limit:2000ms 节流窗口并设置 t.startTime > 0
-                if self.stop_requested.wait(2.25):
+                if self.stop_requested.wait(2.35):
                     return None
                 count += 1
 
@@ -13809,10 +14082,16 @@ class AISolver:
                 or parse_qs(player.query).get('courseResourceId') != [resource]):
             return set()
 
-        groups = [g for g in task.get('_record_groups') or [] if g['kind'] in ('video', 'audio')]
+        all_records = task.get('_record_groups') or []
+        groups = [g for g in all_records if g['kind'] in ('video', 'audio')]
         totals = Counter(g['kind'] for g in groups)
         completed = Counter(g['kind'] for g in groups if g['progress'] == 100)
         eligible = {kind for kind, total in totals.items() if completed[kind] == total}
+        # 若平台学习记录已精确匹配且非空，但该任务清单里压根没有 audio/video 考核项（如 Vocabulary 生词发音），直接跳过该类媒体
+        if all_records:
+            for kind in ('audio', 'video'):
+                if totals[kind] == 0:
+                    eligible.add(kind)
         if not eligible:
             return set()
         try:
@@ -13885,6 +14164,18 @@ class AISolver:
             pass
         return False, 1.0
 
+    def _publish_unrecorded_media_kinds(self) -> set:
+        """返回平台学习记录中明确尚未完成的媒体类型（video / audio），避免被本地缓存误跳过。"""
+        task = getattr(self, '_current_directory_task', None) or {}
+        if not task.get('_record_matched'):
+            return set()
+        missing = set()
+        for group in task.get('_record_groups') or []:
+            kind = group.get('kind')
+            if kind in ('video', 'audio') and group.get('progress') != 100:
+                missing.add(kind)
+        return missing
+
     def _publish_play_task_media(self, task_name: str = ''):
         """播放独立音视频和已提交题组中的材料：支持稳定指纹断点续播、三级自愈与刷新重连。"""
         scope = getattr(self, '_publish_scope', None)
@@ -13894,6 +14185,7 @@ class AISolver:
         task = getattr(self, '_current_directory_task', None)
         if task is not None and scope_anchor:
             task['_media_scope_key'] = scope_anchor
+        unrecorded_media_kinds = self._publish_unrecorded_media_kinds()
         target_rate = float(getattr(self, '_video_playback_rate', getattr(getattr(self, 'config', None), 'video_playback_rate', 1.0)) or 1.0)
         max_reloads = 2
         reloads = 0
@@ -13904,9 +14196,11 @@ class AISolver:
         cached_this_pass = 0
 
         while not self._should_stop():
-            # 开播前先在外壳层清理可能滞后弹出的「本单元学习规则」弹窗
+            # 开播前先在外壳层清理可能滞后弹出的「本单元学习规则」弹窗，并展开折叠面板让隐藏视频挂载
             PublishPlayer.reset(self.driver)
             self.publish_executor.dismiss_rules_popup()
+            if not self._publish_expand_collapsibles():
+                return None
 
             need_reload = False
             with PublishFrameContext(self.driver) as context:
@@ -13973,6 +14267,15 @@ class AISolver:
                             if self.stop_requested.wait(0.35):
                                 return None
                         if video is None:
+                            try:
+                                wdiag = self.driver.execute_script("""
+                                    const w = arguments[0];
+                                    const r = w.getBoundingClientRect();
+                                    return {w: Math.round(r.width), h: Math.round(r.height), html: (w.outerHTML || '').replace(/\\s+/g, ' ').slice(0, 220)};
+                                """, wrapper) or {}
+                                print(f"    [音视频挂载诊断] 第 {total_found} 段 wrapper={wdiag}")
+                            except Exception:
+                                pass
                             raise TimeoutError(f"等待 <{tag}> 元素挂载超时")
 
                         # 2. 主动唤醒 preload="none" / HLS 播放器拉取元数据，避免 duration 长期 NaN 超时
@@ -14043,12 +14346,23 @@ class AISolver:
                         except Exception:
                             already_ended = False
 
-                        if fp in watched_store or already_ended:
+                        force_replay = (not in_group) and (tag in unrecorded_media_kinds)
+                        if (fp in watched_store or already_ended) and not force_replay:
                             if fp in watched_store:
                                 cached_this_pass += 1
                             skipped_this_pass += 1
                             print(f'    跳过已完整播完的音视频（第 {total_found} 段，{int(duration)} 秒）')
                             continue
+
+                        if force_replay and (fp in watched_store or already_ended):
+                            print(f'    平台学习记录显示该音视频尚未完成（第 {total_found} 段），忽略本地缓存重新播放')
+                            if already_ended:
+                                try:
+                                    self.driver.execute_script('arguments[0].currentTime = 0;', video)
+                                except Exception:
+                                    pass
+
+                        self._publish_ensure_reader_visible()
 
                         applied_rate = 1.0
                         if target_rate > 1.0:
@@ -15840,6 +16154,16 @@ class AISolver:
                 print(f"    准确率不足被平台拒绝，清错答历史并原位重试（第 {attempt_idx}/{max_group_attempts - 1} 次）…")
                 if isinstance(getattr(self.ai_client, 'conversation_history', None), list):
                     self.ai_client.conversation_history.clear()
+                if self.stop_requested.wait(1.0):
+                    return False
+                try:
+                    if not self.driver.execute_script('return window !== window.top;'):
+                        PublishFrameContext(self.driver).enter()
+                except Exception:
+                    PublishFrameContext(self.driver).enter()
+                group = resolver() or group
+                self._publish_wait_group_rendered(group, timeout=8.0, group_type=group_type, resolver=resolver)
+                group = resolver() or group
 
             direction = parser.group_direction(group)
             unsupported_before = len(parser.unsupported)

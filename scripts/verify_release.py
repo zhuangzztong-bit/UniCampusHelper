@@ -51,8 +51,10 @@ def check_metadata_and_branding() -> None:
         assert "YSJohnson" not in text, f"Legacy GitHub owner found in {qml.name}"
         assert "UnipusAI-Helper" not in text, f"Legacy app name found in {qml.name}"
     theme_text = (qml_dir / "Theme.qml").read_text(encoding="utf-8")
-    assert "readonly property bool dark: false" in theme_text, "Theme.qml must be light mode"
-    print(f"[PASS] Branding, version (v{meta.APP_VERSION}), GitHub URL, and light-mode Theme.qml verified")
+    assert "Qt.styleHints.colorScheme === Qt.ColorScheme.Dark" in theme_text, (
+        "Theme.qml must adapt to OS Light/Dark colorScheme"
+    )
+    print(f"[PASS] Branding, version (v{meta.APP_VERSION}), GitHub URL, and adaptive Light/Dark Theme.qml verified")
 
 
 def check_qml_zero_warnings_and_preview() -> None:

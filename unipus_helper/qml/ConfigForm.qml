@@ -262,6 +262,45 @@ Item {
                             }
                         }
                     }
+
+                    // About / Project Home (relocated from sidebar bottom per macOS sidebar guidelines)
+                    Rectangle {
+                        objectName: "githubInfo"
+                        Layout.fillWidth: true
+                        implicitHeight: githubRow.implicitHeight + 24
+                        radius: 10
+                        color: Theme.raised
+                        border.width: 1
+                        border.color: Theme.subtleLine
+                        RowLayout {
+                            id: githubRow
+                            anchors.fill: parent
+                            anchors.leftMargin: 16; anchors.rightMargin: 16
+                            anchors.topMargin: 12; anchors.bottomMargin: 12
+                            spacing: 10
+                            Icon { name: "github"; Layout.preferredWidth: 16; Layout.preferredHeight: 16 }
+                            UiText {
+                                objectName: "githubLabel"
+                                text: "GitHub 项目主页"
+                                color: Theme.secondary
+                                font.pixelSize: 13
+                                font.weight: Font.Medium
+                            }
+                            TextEdit {
+                                objectName: "githubAddress"
+                                Layout.fillWidth: true; Layout.minimumWidth: 0
+                                text: (typeof workbench !== "undefined" && workbench.state && workbench.state.githubDisplay)
+                                    ? workbench.state.githubDisplay
+                                    : "github.com/zhuangzztong-bit/UniCampusHelper"
+                                readOnly: true; selectByMouse: true; textFormat: TextEdit.PlainText
+                                font.family: Theme.monoFamily; font.pixelSize: 12; font.weight: Font.Normal
+                                font.hintingPreference: Font.PreferFullHinting; renderType: TextEdit.NativeRendering
+                                color: Theme.muted; selectedTextColor: "#ffffff"; selectionColor: Theme.accentFill
+                                horizontalAlignment: TextEdit.AlignRight
+                                Accessible.name: "GitHub 地址：" + text
+                            }
+                        }
+                    }
                 }
             }
         }

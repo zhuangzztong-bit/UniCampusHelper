@@ -227,13 +227,70 @@ class ConfigEditor(QObject):
         self.saved.emit(message, True)
 
 
+def _detect_system_dark(app: QGuiApplication) -> bool:
+    try:
+        scheme = app.styleHints().colorScheme()
+        if scheme == Qt.ColorScheme.Dark:
+            return True
+        if scheme == Qt.ColorScheme.Light:
+            return False
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        try:
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            ) as key:
+                val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+                return int(val) == 0
+        except Exception:
+            pass
+    return False
+
+
+class ThemeState(QObject):
+    darkChanged = Signal()
+
+    def __init__(self, app: QGuiApplication, forced_dark: bool | None = None):
+        super().__init__()
+        self._app = app
+        self._forced_dark = forced_dark
+        self._dark = forced_dark if forced_dark is not None else _detect_system_dark(app)
+        try:
+            app.styleHints().colorSchemeChanged.connect(self._on_scheme_changed)
+        except Exception:
+            pass
+
+    @Property(bool, notify=darkChanged)
+    def dark(self) -> bool:
+        return self._dark
+
+    def set_dark(self, value: bool) -> None:
+        self._forced_dark = bool(value)
+        if self._dark != self._forced_dark:
+            self._dark = self._forced_dark
+            self.darkChanged.emit()
+
+    def _on_scheme_changed(self, *_args) -> None:
+        if self._forced_dark is not None:
+            return
+        detected = _detect_system_dark(self._app)
+        if detected != self._dark:
+            self._dark = detected
+            self.darkChanged.emit()
+
+
 def setup_first_run(platform_mode="ucampus"):
     QQuickStyle.setStyle("Basic")
     app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
     _, mono_family = configure_ui_font(app)
     editor = ConfigEditor(PROJECT_ROOT / "config.json", first_run=True, platform_mode=platform_mode)
+    theme_state = ThemeState(app)
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty("uiMonoFont", mono_family)
+    engine.rootContext().setContextProperty("uiThemeState", theme_state)
     engine.rootContext().setContextProperty("configEditor", editor)
     engine.load(QUrl.fromLocalFile(str(QML_DIR / "ConfigEditor.qml")))
     if not engine.rootObjects():
@@ -262,7 +319,9 @@ def choose_platform():
     app.setApplicationName("UniCampusHelper")
     app.setWindowIcon(QIcon(str(QML_DIR / "icons" / "app.svg")))
     chooser = PlatformChoice()
+    theme_state = ThemeState(app)
     engine = QQmlApplicationEngine()
+    engine.rootContext().setContextProperty("uiThemeState", theme_state)
     engine.setInitialProperties({"platformChooser": chooser})
     try:
         engine.load(QUrl.fromLocalFile(str(QML_DIR / "PlatformChooser.qml")))
@@ -1123,7 +1182,6 @@ class NativeModernGUI(WorkbenchController):
         app.setApplicationName(APP_NAME)
         app.setOrganizationName(APP_NAME)
         app.setWindowIcon(QIcon(str(QML_DIR / "icons" / "app.svg")))
-        app.styleHints().setColorScheme(Qt.ColorScheme.Light)
         _, mono_family = configure_ui_font(app)
         log_path = PROJECT_ROOT / "logs" / "native-ui.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1157,7 +1215,9 @@ class NativeModernGUI(WorkbenchController):
         voice_bridge = VoiceStudioBridge(config_path, solver=self.solver, config_editor=config_editor)
         voice_bridge_ref[0] = voice_bridge
 
+        theme_state = ThemeState(app)
         engine.rootContext().setContextProperty("uiMonoFont", mono_family)
+        engine.rootContext().setContextProperty("uiThemeState", theme_state)
         engine.rootContext().setContextProperty("configEditor", config_editor)
         engine.rootContext().setContextProperty("voiceStudio", voice_bridge)
         engine.rootContext().setContextProperty("workbench", bridge)

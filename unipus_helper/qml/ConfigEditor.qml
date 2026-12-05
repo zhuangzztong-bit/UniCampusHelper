@@ -22,6 +22,13 @@ ApplicationWindow {
             Theme.monoFamily = uiMonoFont
     }
 
+    Binding {
+        target: Theme
+        property: "dark"
+        value: typeof uiThemeState !== "undefined" && uiThemeState ? uiThemeState.dark : false
+        when: typeof uiThemeState !== "undefined" && uiThemeState !== null
+    }
+
     Shortcut { sequences: [StandardKey.Save]; onActivated: configForm.saveSettings() }
     Shortcut { sequence: "Escape"; onActivated: window.close() }
     Shortcut { sequences: [StandardKey.Close]; onActivated: window.close() }

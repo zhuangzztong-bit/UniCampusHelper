@@ -1,136 +1,97 @@
 import QtQuick
 import QtQuick.Layouts
 
-Item {
+// Signature element: compact single-strip Course Progress Rail replacing 4 heavy KPI cards.
+Rectangle {
     id: overview
     property var counts: ({ all: 0, done: 0, pending: 0 })
     readonly property real completion: counts.all > 0 ? counts.done / counts.all : 0
     property bool compact: false
-    implicitHeight: compact ? 70 : 80
+
+    implicitHeight: compact ? 46 : 52
+    radius: 10
+    color: Theme.surface
+    border.width: 1
+    border.color: Theme.line
 
     RowLayout {
         anchors.fill: parent
-        spacing: overview.compact ? 10 : 14
+        anchors.leftMargin: overview.compact ? 14 : 18
+        anchors.rightMargin: overview.compact ? 14 : 18
+        spacing: overview.compact ? 14 : 20
 
-        Repeater {
-            model: [
-                { key: "all", title: "总任务数", icon: "list", tone: Theme.ink, rail: Theme.line },
-                { key: "done", title: "已完成", icon: "completed", tone: Theme.success, rail: Theme.success },
-                { key: "pending", title: "待完成", icon: "pending", tone: Theme.compulsory, rail: Theme.warning }
-            ]
-            delegate: Rectangle {
-                id: card
-                required property var modelData
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                Layout.preferredWidth: overview.compact ? 140 : 185
-                Layout.minimumWidth: 120
-                radius: 10
-                color: Theme.surface
-                border.width: 1
-                border.color: Theme.line
-                clip: true
+        // Compact inline metrics with tabular numerals
+        RowLayout {
+            spacing: overview.compact ? 14 : 20
 
-                Rectangle {
-                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                    height: 2
-                    color: card.modelData.rail
-                    opacity: card.modelData.key === "all" ? 0.55 : 0.85
-                }
-
-                RowLayout {
-                    anchors.fill: parent
-                    anchors.leftMargin: overview.compact ? 14 : 18
-                    anchors.rightMargin: overview.compact ? 14 : 18
-                    spacing: overview.compact ? 10 : 14
+            Repeater {
+                model: [
+                    { key: "all", title: "总任务", tone: Theme.ink, dot: Theme.muted },
+                    { key: "done", title: "已完成", tone: Theme.success, dot: Theme.success },
+                    { key: "pending", title: "待完成", tone: Theme.compulsory, dot: Theme.warning }
+                ]
+                delegate: RowLayout {
+                    id: metricItem
+                    required property var modelData
+                    spacing: 6
 
                     Rectangle {
-                        width: overview.compact ? 32 : 36
-                        height: width
-                        radius: 8
-                        color: Theme.raised
-                        border.width: 1
-                        border.color: Theme.subtleLine
-                        Icon {
-                            name: card.modelData.icon
-                            anchors.centerIn: parent
-                            width: 18; height: 18
-                        }
+                        width: 6; height: 6; radius: 3
+                        color: metricItem.modelData.dot
                     }
-
-                    ColumnLayout {
-                        Layout.fillWidth: true; spacing: 2
-                        UiText {
-                            text: card.modelData.title
-                            color: Theme.muted
-                            font.pixelSize: 12
-                            Layout.fillWidth: true
-                        }
-                        UiText {
-                            objectName: "overview_" + card.modelData.key
-                            text: String(overview.counts[card.modelData.key] || 0)
-                            mono: true
-                            color: card.modelData.tone
-                            font.pixelSize: overview.compact ? 22 : 26
-                            font.weight: Font.DemiBold
-                            font.features: { "tnum": 1 }
-                        }
+                    UiText {
+                        text: metricItem.modelData.title
+                        color: Theme.muted
+                        font.pixelSize: 12
+                    }
+                    UiText {
+                        objectName: "overview_" + metricItem.modelData.key
+                        text: String(overview.counts[metricItem.modelData.key] || 0)
+                        mono: true
+                        color: metricItem.modelData.tone
+                        font.pixelSize: overview.compact ? 15 : 16
+                        font.weight: Font.DemiBold
+                        font.features: { "tnum": 1 }
                     }
                 }
             }
         }
 
-        // Progress card (wider proportion for readable progress track)
         Rectangle {
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            Layout.preferredWidth: overview.compact ? 220 : 300
-            Layout.minimumWidth: overview.compact ? 180 : 220
-            radius: 10
-            color: Theme.surface
-            border.width: 1
-            border.color: Theme.line
-            clip: true
+            width: 1; height: 18
+            color: Theme.subtleLine
+        }
 
-            Rectangle {
-                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                height: 2
-                color: overview.completion >= 0.999 ? Theme.success : Theme.accent
-                opacity: 0.85
+        // Integrated Course Progress Track
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 12
+
+            UiText {
+                visible: !overview.compact
+                text: "整体进度"
+                color: Theme.muted
+                font.pixelSize: 12
             }
 
-            ColumnLayout {
-                anchors.fill: parent
-                anchors.leftMargin: overview.compact ? 14 : 18
-                anchors.rightMargin: overview.compact ? 14 : 18
-                anchors.topMargin: 12; anchors.bottomMargin: 12
-                spacing: 10
+            ProgressTrack {
+                objectName: "courseProgress"
+                Layout.fillWidth: true
+                Layout.minimumWidth: 96
+                value: overview.completion
+                implicitHeight: 7
+            }
 
-                RowLayout {
-                    Layout.fillWidth: true
-                    UiText {
-                        text: "整体完成进度"
-                        color: Theme.muted
-                        font.pixelSize: 12
-                        Layout.fillWidth: true
-                    }
-                    UiText {
-                        objectName: "overview_progress"
-                        text: (overview.completion * 100).toFixed(1) + "%"
-                        mono: true
-                        font.pixelSize: overview.compact ? 16 : 18
-                        font.weight: Font.DemiBold
-                        font.features: { "tnum": 1 }
-                        color: overview.completion >= 0.999 ? Theme.success : Theme.ink
-                    }
-                }
-
-                ProgressTrack {
-                    objectName: "courseProgress"
-                    Layout.fillWidth: true
-                    value: overview.completion
-                    implicitHeight: 8
-                }
+            UiText {
+                objectName: "overview_progress"
+                text: (overview.completion * 100).toFixed(1) + "%"
+                mono: true
+                font.pixelSize: overview.compact ? 14 : 15
+                font.weight: Font.DemiBold
+                font.features: { "tnum": 1 }
+                color: overview.completion >= 0.999 ? Theme.success : Theme.ink
+                Layout.preferredWidth: 54
+                horizontalAlignment: Text.AlignRight
             }
         }
     }

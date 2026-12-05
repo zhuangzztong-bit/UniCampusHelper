@@ -25,6 +25,8 @@ ApplicationWindow {
     readonly property string platformMode: typeof uiPlatformMode !== "undefined" ? uiPlatformMode : "ucampus"
     property int currentPage: window.platformMode === "pta" ? 2 : 0
     property string logLevelFilter: "all"
+    property bool sidebarCollapsed: false
+    readonly property int sidebarExpandedWidth: window.width < 1120 ? 228 : 246
     readonly property int pageMargin: width < 1120 ? 20 : 28
     readonly property bool compactHeight: height < 730
     readonly property var appState: workbench.state
@@ -37,6 +39,13 @@ ApplicationWindow {
     Component.onCompleted: {
         if (typeof uiMonoFont !== "undefined" && uiMonoFont)
             Theme.monoFamily = uiMonoFont
+    }
+
+    Binding {
+        target: Theme
+        property: "dark"
+        value: typeof uiThemeState !== "undefined" && uiThemeState ? uiThemeState.dark : false
+        when: typeof uiThemeState !== "undefined" && uiThemeState !== null
     }
 
     function finishProcessingNavigation() {
@@ -79,17 +88,28 @@ ApplicationWindow {
         sequences: [StandardKey.Save]
         onActivated: { if (window.currentPage === 3) embeddedConfig.saveSettings() }
     }
+    Shortcut {
+        sequence: "Ctrl+\\"
+        onActivated: window.sidebarCollapsed = !window.sidebarCollapsed
+    }
     Shortcut { sequence: StandardKey.Quit; onActivated: window.close() }
 
     RowLayout {
         anchors.fill: parent; spacing: 0
 
-        // LEFT SIDEBAR
+        // LEFT SIDEBAR (collapsible desktop navigation)
         Rectangle {
-            Layout.preferredWidth: window.width < 1120 ? 228 : 250
+            id: sidebarPane
+            Layout.preferredWidth: window.sidebarCollapsed ? 0 : window.sidebarExpandedWidth
             Layout.minimumWidth: Layout.preferredWidth; Layout.maximumWidth: Layout.preferredWidth
             Layout.fillHeight: true; Layout.minimumHeight: 0
+            visible: Layout.preferredWidth > 0
+            clip: true
             color: Theme.sidebar
+
+            Behavior on Layout.preferredWidth {
+                NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutCubic }
+            }
 
             Rectangle { anchors.right: parent.right; width: 1; height: parent.height; color: Theme.line }
 
@@ -279,33 +299,6 @@ ApplicationWindow {
                     }
                     ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                 }
-
-                Rectangle {
-                    Layout.fillWidth: true; Layout.preferredHeight: 1
-                    Layout.topMargin: 10; Layout.bottomMargin: 8; color: Theme.subtleLine
-                }
-
-                ColumnLayout {
-                    objectName: "githubInfo"
-                    Layout.fillWidth: true; Layout.minimumWidth: 0
-                    Layout.leftMargin: 6; Layout.rightMargin: 6; spacing: 4
-                    RowLayout {
-                        Layout.fillWidth: true; spacing: 6
-                        Icon { name: "github"; Layout.preferredWidth: 15; Layout.preferredHeight: 15 }
-                        UiText { objectName: "githubLabel"; text: "GitHub 项目主页"; color: Theme.muted; font.pixelSize: 12; Layout.fillWidth: true }
-                    }
-                    TextEdit {
-                        objectName: "githubAddress"
-                        Layout.fillWidth: true; Layout.minimumWidth: 0
-                        text: window.appState.githubDisplay || "github.com/zhuangzztong-bit/UniCampusHelper"
-                        readOnly: true; selectByMouse: true; textFormat: TextEdit.PlainText
-                        wrapMode: TextEdit.Wrap
-                        font.family: Theme.monoFamily; font.pixelSize: 11; font.weight: Font.Normal
-                        font.hintingPreference: Font.PreferFullHinting; renderType: TextEdit.NativeRendering
-                        color: Theme.muted; selectedTextColor: "white"; selectionColor: Theme.accentFill
-                        Accessible.name: "GitHub 地址：" + text
-                    }
-                }
             }
         }
 
@@ -316,18 +309,29 @@ ApplicationWindow {
 
             // Top Workspace Header
             RowLayout {
-                Layout.fillWidth: true; Layout.preferredHeight: window.compactHeight ? 68 : 78
-                Layout.topMargin: window.compactHeight ? 14 : 20; Layout.bottomMargin: window.compactHeight ? 12 : 16; spacing: 20
+                Layout.fillWidth: true; Layout.preferredHeight: window.compactHeight ? 58 : 64
+                Layout.topMargin: window.compactHeight ? 12 : 16; Layout.bottomMargin: window.compactHeight ? 10 : 12; spacing: 14
+
+                ActionButton {
+                    objectName: "toggleSidebar"
+                    iconName: "list"
+                    quiet: true
+                    implicitWidth: 34; implicitHeight: 34
+                    leftPadding: 8; rightPadding: 8
+                    Accessible.name: window.sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"
+                    hint: (window.sidebarCollapsed ? "展开侧边栏" : "收起侧边栏") + "（Ctrl+\\）"
+                    onClicked: window.sidebarCollapsed = !window.sidebarCollapsed
+                }
 
                 ColumnLayout {
-                    Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 3
+                    Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 2
                     UiText {
                         text: window.currentPage === 1 ? "我的音色工作室"
                             : window.currentPage === 2 ? "运行日志"
                             : window.currentPage === 3 ? "系统配置"
                             : window.currentPage === 4 ? "PTA 编程题"
                             : workbench.activeUnit === "all" ? "全部课程任务" : workbench.activeUnit
-                        font.pixelSize: window.compactHeight ? 24 : 27
+                        font.pixelSize: window.compactHeight ? 22 : 24
                         font.weight: Font.DemiBold
                         Layout.fillWidth: true
                     }
@@ -379,26 +383,26 @@ ApplicationWindow {
                 Layout.bottomMargin: window.compactHeight ? 10 : 14
                 spacing: 10
 
-                // Page 0 actions
+                // Page 0 actions (single primary CTA rule: scanAll is primary only when no tasks exist)
                 ActionButton {
                     objectName: "scanAll"; visible: window.currentPage === 0
-                    text: "扫描全部单元"; iconName: "refresh"; implicitHeight: window.compactHeight ? 36 : 38
-                    primary: true; leftPadding: 18; rightPadding: 18
+                    text: "扫描全部单元"; iconName: "refresh"; implicitHeight: window.compactHeight ? 34 : 36
+                    primary: summary.total === 0; leftPadding: 16; rightPadding: 16
                     hint: "读取当前教材全部单元的任务"
                     enabled: window.appState.ready && !window.busy
                     onClicked: workbench.start("scan")
                 }
                 ActionButton {
                     objectName: "scanUnit"; visible: window.currentPage === 0
-                    text: "扫描当前单元"; iconName: "layers"; implicitHeight: window.compactHeight ? 36 : 38
+                    text: "扫描当前单元"; iconName: "layers"; implicitHeight: window.compactHeight ? 34 : 36
                     hint: "读取课程浏览器当前所在的单元"
                     enabled: window.appState.ready && !window.busy
                     onClicked: workbench.start("scan_unit")
                 }
                 ActionButton {
                     objectName: "processPage"; visible: window.currentPage === 0
-                    text: "处理当前页"; iconName: "page"; implicitHeight: window.compactHeight ? 36 : 38
-                    hint: "直接处理课程浏览器中已打开的题目"
+                    text: "处理当前页…"; iconName: "page"; implicitHeight: window.compactHeight ? 34 : 36
+                    hint: "打开确认框并直接处理课程浏览器中已打开的题目"
                     enabled: window.appState.ready && !window.busy
                     onClicked: quickDialog.open()
                 }
