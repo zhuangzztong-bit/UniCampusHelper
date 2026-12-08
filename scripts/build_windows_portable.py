@@ -61,7 +61,7 @@ def build(output_dir: Path, ref: str, index_url: str, runtime_archive: Path | No
 
         if sys.platform == "win32":
             subprocess.run([str(runtime / "python.exe"), "-B", "-c",
-                            "import selenium, openai, numpy; from PySide6 import QtCore, QtQml, QtQuick"],
+                            "import selenium, openai, numpy, PIL; from PySide6 import QtCore, QtQml, QtQuick"],
                            cwd=app, check=True)
         asset = output_dir / ASSET_NAME
         pending = None

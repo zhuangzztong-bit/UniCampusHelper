@@ -11,7 +11,7 @@ from datetime import datetime
 
 
 INDEXES = ("https://pypi.tuna.tsinghua.edu.cn/simple/", "https://pypi.org/simple")
-CORE_CHECK = "import selenium, openai, numpy; from PySide6 import QtCore, QtQml, QtQuick"
+CORE_CHECK = "import selenium, openai, numpy, PIL; from PySide6 import QtCore, QtQml, QtQuick"
 AUDIO_CHECK = "import whisper, edge_tts, sounddevice, av"
 
 
