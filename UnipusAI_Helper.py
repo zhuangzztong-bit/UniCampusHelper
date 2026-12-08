@@ -17502,12 +17502,17 @@ class AISolver:
         if self.stop_requested.wait(0.35):
             return False
         confirmed = False
+        confirm_clicks = 0
         onboarding_clicks = 0
+        resubmitted = False
         start = time.time()
 
         while time.time() - start < timeout and not self._should_stop():
             try:
-                dialog = self._handle_confirm_dialog_detail()
+                if confirm_clicks < 2:
+                    dialog = self._handle_confirm_dialog_detail()
+                else:
+                    dialog = {'clicked': '', 'kind': '', 'message': ''}
                 if dialog.get('kind') == 'stopped':
                     return False
                 if dialog.get('clicked'):
@@ -17516,11 +17521,9 @@ class AISolver:
                         return False
                     if kind == 'confirm':
                         confirmed = True
-                        continue
-                    if kind == 'onboarding':
+                        confirm_clicks += 1
+                    elif kind == 'onboarding':
                         onboarding_clicks += 1
-                        if onboarding_clicks <= 2:
-                            continue
 
                 state = self._get_submit_button_state()
                 if state == 'gone':
@@ -17528,7 +17531,6 @@ class AISolver:
                             or self._has_redo_button()
                             or bool(self._read_answer_analysis())):
                         print("   已收到页面作答回执，待学习记录确认")
-                        self._handle_confirm_dialog()
                         return True
                 if state == 'gone' or (confirmed and state == 'active'):
                     body_text = self.driver.find_element(By.TAG_NAME, 'body').text
@@ -17540,6 +17542,15 @@ class AISolver:
                         self._submission_unconfirmed = True
                         print("   已显示本次答题情况，待 U 校园学习记录确认")
                         return False
+                # 若先关闭了「我知道了」时间/引导弹窗且提交按钮仍活跃、未弹出确认框，说明首次提交点击被遮罩吃掉，补点一次提交
+                if (onboarding_clicks > 0 and not confirmed and not resubmitted
+                        and state == 'active' and (time.time() - start) >= 1.8):
+                    resubmitted = True
+                    print("   关闭提示弹窗后提交按钮仍活跃，补点一次提交...")
+                    try:
+                        self.executor.submit()
+                    except Exception:
+                        pass
 
             except Exception:
                 pass

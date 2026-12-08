@@ -832,6 +832,35 @@ def check_unit6_missing_read_dwell_and_writing_redo() -> None:
     assert "ucOnboardingTries" in dialog_src
     assert dialog_src.index("globalConfirmTexts.has(text)") < dialog_src.index("for (const sel of onboardingSelectors)")
 
+    # 8. _wait_for_submit_complete 行为验证：
+    # (a) 点击「确定」后页面已出现重做按钮（返回修改）且提交按钮消失时，立刻返回 True，不重复狂点残留确定弹窗
+    confirm_calls = []
+    solver._handle_confirm_dialog_detail = lambda: confirm_calls.append(1) or {"clicked": "确定", "kind": "confirm", "message": ""}
+    solver._get_submit_button_state = lambda: "gone"
+    solver._read_task_score = lambda: None
+    solver._has_redo_button = lambda: True
+    solver._read_answer_analysis = lambda: ""
+    with patch.object(threading.Event, "wait", return_value=False):
+        assert solver._wait_for_submit_complete(timeout=5) is True
+    assert len(confirm_calls) == 1
+
+    # (b) 首次点击提交被「我知道了」遮罩吃掉后，关窗且提交按钮仍 active 时自动补点一次 submit()
+    resubmits = []
+    seq = iter([
+        {"clicked": "我知道了", "kind": "onboarding", "message": "本单元学习时间"},
+        {"clicked": "", "kind": "", "message": ""},
+        {"clicked": "确定", "kind": "confirm", "message": ""},
+    ])
+    solver._handle_confirm_dialog_detail = lambda: next(seq, {"clicked": "", "kind": "", "message": ""})
+    solver._get_submit_button_state = lambda: "gone" if resubmits else "active"
+    solver._has_redo_button = lambda: bool(resubmits)
+    solver.executor = SimpleNamespace(submit=lambda: resubmits.append(1) or True)
+    clock = iter([0.0, 0.5, 2.0, 2.5, 3.0, 3.5])
+    with patch.object(uah.time, "time", side_effect=lambda: next(clock, 4.0)):
+        with patch.object(threading.Event, "wait", return_value=False):
+            assert solver._wait_for_submit_complete(timeout=10) is True
+    assert len(resubmits) == 1
+
     print("[PASS] Unit 6 non-clickable read dwell, Writing redo, locked guard, audio cache, legacy reading & confirm priority passed")
 
 
