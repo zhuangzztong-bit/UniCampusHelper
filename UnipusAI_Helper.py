@@ -84,6 +84,7 @@ os.environ.setdefault("MKL_NUM_THREADS", "2")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
 ensure_writable_temp_dir()
 
+from unipus_helper.ai_client import OpenAICompatibleClient
 from unipus_helper.audio_recognizer import AudioTranscriber
 from unipus_helper.browser import DEFAULT_BROWSER, driver_api, get_spec, normalize_browser
 from unipus_helper.config_store import read_config
@@ -97,6 +98,7 @@ from unipus_helper.model_api import (
     model_error_retryable, model_error_status,
 )
 from unipus_helper.secret_store import unprotect_pta_password
+from unipus_helper.vocabulary_store import VocabularyStore, _normalize_vocab_key, _similarity
 from selenium.common.exceptions import (NoSuchDriverException, NoSuchElementException,
                                         NoSuchFrameException, TimeoutException,
                                         StaleElementReferenceException, SessionNotCreatedException,
@@ -556,112 +558,6 @@ def blank_cjk_hints(q: "Question") -> List[str]:
     return hints if len(hints) == count else []
 
 
-def _normalize_vocab_key(text: str) -> str:
-    """中文释义归一化：去括注、去标点、去空格，降低对照表命中难度。"""
-    value = (text or '').strip()
-    value = re.sub(r'[（(].*?[)）]', '', value)
-    value = re.sub(r'[\s，,。.；;、:：!！?？\'"“”‘’…—-]+', '', value)
-    return value.lower()
-
-
-class VocabularyStore:
-    """Vocabulary 页的中英对照缓存。
-
-    Exercise 1 的填空题就是把 Vocabulary 里的词按中文提示还原成英文，让模型
-    自由发挥时经常写错搭配（例如把「老年大学」译成 the elderly university）。
-    这里把页面上的对照表收下来：能直接命中的空完全不问模型，命不中的则把整张
-    对照表塞进提示词，要求模型优先使用已有译法。
-    """
-
-    MAX_PAIRS = 80
-
-    def __init__(self):
-        self.pairs: Dict[str, str] = {}       # 归一化中文 → 英文
-        self.rows: List[Tuple[str, str]] = []  # (英文, 中文) 按页面出现顺序
-
-    def __len__(self) -> int:
-        return len(self.rows)
-
-    def add_rows(self, rows) -> int:
-        """批量写入 [(en, zh)] 或 [{'en':..,'zh':..}]，返回新增条数。"""
-        added = 0
-        for row in rows or []:
-            if isinstance(row, dict):
-                en, zh = row.get('en') or row.get('english'), row.get('zh') or row.get('chinese')
-            elif isinstance(row, (list, tuple)) and len(row) >= 2:
-                en, zh = row[0], row[1]
-            else:
-                continue
-            if self.add(en, zh):
-                added += 1
-        return added
-
-    def add(self, en: str, zh: str) -> bool:
-        en = re.sub(r'\s+', ' ', (en or '')).strip(' .;:-')
-        # 原声 <audio> 的 name 参数常带 .wav/.mp3 后缀，不是词本身
-        en = re.sub(r'\.(wav|mp3|m4a|ogg|flac)$', '', en, flags=re.I).strip()
-        zh = re.sub(r'\s+', ' ', (zh or '')).strip(' .;:-')
-        if not en or not zh:
-            return False
-        if not re.search(r'[A-Za-z]{2}', en) or not CJK_CHAR_PATTERN.search(zh):
-            return False
-        if len(en) > 80 or len(zh) > 40:
-            return False
-        key = _normalize_vocab_key(zh)
-        if not key:
-            return False
-        if self.pairs.get(key, '').lower() == en.lower():
-            return False
-        if key not in self.pairs and len(self.rows) >= self.MAX_PAIRS:
-            return False
-        self.pairs[key] = en
-        self.rows = [row for row in self.rows if _normalize_vocab_key(row[1]) != key]
-        self.rows.append((en, zh))
-        return True
-
-    def lookup(self, hint: str) -> Optional[str]:
-        """按中文提示找英文原词：先精确、再包含、最后模糊匹配。"""
-        key = _normalize_vocab_key(hint)
-        if not key:
-            return None
-        if key in self.pairs:
-            return self.pairs[key]
-
-        for candidate, en in self.pairs.items():
-            if not candidate:
-                continue
-            if len(key) >= 2 and (key in candidate or candidate in key):
-                return en
-
-        best, best_score = None, 0.0
-        for candidate, en in self.pairs.items():
-            score = _similarity(key, candidate)
-            if score > best_score:
-                best, best_score = en, score
-        return best if best_score >= 0.84 else None
-
-    def prompt_lines(self, limit: int = 40) -> List[str]:
-        lines = []
-        for en, zh in self.rows[:limit]:
-            lines.append(f"     {zh} = {en}")
-        return lines
-
-    def clear(self):
-        self.pairs.clear()
-        self.rows.clear()
-
-
-def _similarity(left: str, right: str) -> float:
-    """两个归一化中文串的相似度（0-1），用于兜住「老年大学/老年大学校」这类变体。"""
-    if not left or not right:
-        return 0.0
-    if left == right:
-        return 1.0
-    common = len(set(left) & set(right))
-    base = max(len(set(left)), len(set(right))) or 1
-    return common / base * 0.9
-
-
 class Selectors:
     """CSS选择器仓库"""
     CHOICE_OPTIONS = [
@@ -981,200 +877,6 @@ class WebDriverHelper:
             return 0
 
 
-class OpenAICompatibleClient:
-    """OpenAI兼容 API客户端 - 职责：仅处理API通信"""
-
-    SYSTEM_PROMPT = """你是一个专业的英语教学助手，擅长分析英语题目。
-请根据题目要求给出准确答案，注意区分不同题型：
-- 词汇匹配题：根据英文选中文，或根据中文选英文
-- 选词填空：选择最合适的单词填入
-- 阅读理解：基于文章内容作答
-- 听力选择题：基于音频转写内容作答
-- 视频选择题：基于视频转写内容作答
-- 排序题：根据材料出现顺序返回选项字母序列"""
-
-    def __init__(self, config: Config):
-        self.config = config
-        self.client = make_model_client(config.base_url, config.api_key)
-        self.conversation_history: List[Dict] = []
-        self.material_messages: List[Dict] = []  # 材料独立保留，不随问答窗口裁剪
-        self.current_chapter_id: Optional[str] = None
-        self.accumulated_passages: set = set()  # 已累积的原文哈希，防重复
-
-    def start_new_chapter(self, chapter_id: str):
-        """开始新章节，记录章节ID（不自动清空历史）"""
-        self.current_chapter_id = chapter_id
-        print(f" 记录章节: {chapter_id[:50]}")
-
-    def force_reset(self, chapter_id: str):
-        """强制清空所有历史，无论章节是否相同"""
-        self.conversation_history = []
-        self.material_messages = []
-        self.current_chapter_id = chapter_id
-        self.accumulated_passages = set()
-        print(f" 强制重置章节: {chapter_id[:50]}")
-
-    def add_passage_if_new(self, passage: str) -> bool:
-        """添加原文（如果是新的），返回是否添加成功"""
-        return self._add_context_if_new(passage, "阅读材料", "材料")
-
-    def add_audio_transcript_if_new(self, transcript: str) -> bool:
-        """添加音频转写（如果是新的），返回是否添加成功"""
-        return self._add_context_if_new(transcript, "听力音频转写", "音频转写")
-
-    def add_video_transcript_if_new(self, transcript: str) -> bool:
-        """添加视频转写（如果是新的），返回是否添加成功"""
-        return self._add_context_if_new(transcript, "视频转写", "视频转写")
-
-    def _add_context_if_new(self, content: str, label: str, ack_label: str) -> bool:
-        """添加可复用上下文，按内容哈希去重"""
-        if not content or not content.strip() or (label == '阅读材料' and len(content) < 50):
-            return False
-
-        passage_hash = hashlib.md5(content.encode()).hexdigest()[:16]
-
-        if passage_hash in self.accumulated_passages:
-            print(f"    {ack_label}已存在，跳过")
-            return False
-
-        self.accumulated_passages.add(passage_hash)
-        material_index = len(self.accumulated_passages)
-
-        passage_msg = {
-            "role": "user",
-            "content": f"【{label} {material_index}】\n\n{content}\n\n请理解以上内容，等待后续问题。"
-        }
-        self.material_messages.append(passage_msg)
-        self.material_messages.append({
-            "role": "assistant",
-            "content": f"我已理解{ack_label} {material_index}。请提出问题。"
-        })
-
-        print(f"    新增{ack_label}（{len(content)}字符），当前共{len(self.accumulated_passages)}份上下文")
-        return True
-
-    @staticmethod
-    def _is_image_unsupported_error(exc: Exception) -> bool:
-        text = str(exc).lower()
-        if not any(word in text for word in
-                   ('image', 'vision', 'multimodal', 'image_url', 'unsupported content')):
-            return False
-        status = getattr(exc, 'status_code', None)
-        if status is None:
-            status = getattr(getattr(exc, 'response', None), 'status_code', None)
-        return status is None or status in (400, 404, 413, 415, 422)
-
-    def ask(self, prompt: str, retry_count: int = 3, stop_requested: Optional[threading.Event] = None,
-            screenshot: Optional[bytes] = None, remember: bool = True,
-            require_image: bool = False) -> Optional[str]:
-        """Retry recoverable failures within the configured output limit and retry budget."""
-        try:
-            max_tokens = max(1, int(self.config.max_tokens))
-        except (ValueError, TypeError, OverflowError):
-            max_tokens = 32768
-        deadline = time.monotonic() + MODEL_RETRY_BUDGET
-        print(f"当前ai对话历史共{len(self.conversation_history)}条")
-
-        for attempt in range(retry_count):
-            if stop_requested is not None and stop_requested.is_set():
-                return None
-            if time.monotonic() >= deadline:
-                break
-            ask_prompt = prompt
-            if attempt:
-                ask_prompt += "\n\n【重要】请直接给出最终答案，不要输出推理过程，不要解释。"
-            user_message: Dict[str, Any] = {"role": "user", "content": ask_prompt}
-            if screenshot:
-                user_message["content"] = [
-                    {"type": "text", "text": ask_prompt},
-                    {"type": "image_url", "image_url": {"url": "data:image/png;base64," +
-                                                       base64.b64encode(screenshot).decode("ascii")}},
-                ]
-            messages = [
-                {"role": "system", "content": self.SYSTEM_PROMPT},
-                *getattr(self, "material_messages", []),
-                *self.conversation_history,
-                user_message,
-            ]
-            shot = f"，附截图 {len(screenshot) // 1024} KB" if screenshot else ""
-            print(f"【请求】{self.config.model}（{len(ask_prompt)} 字{shot}，max_tokens={max_tokens}，"
-                  f"第 {attempt + 1}/{retry_count} 次）")
-            request_started = time.monotonic()
-            try:
-                remaining = deadline - request_started
-                if remaining <= 0:
-                    break
-                response = self.client.chat.completions.create(
-                    model=self.config.model,
-                    messages=messages,
-                    temperature=self.config.temperature,
-                    max_tokens=max_tokens,
-                    timeout=min(MODEL_REQUEST_TIMEOUT, remaining),
-                )
-                if stop_requested is not None and stop_requested.is_set():
-                    return None
-                choices = getattr(response, "choices", None)
-                if not isinstance(choices, (list, tuple)) or not choices:
-                    print("模型未返回有效作答数据，请检查 API 地址和响应格式")
-                    return None
-                choice = choices[0]
-                finish_reason = choice.finish_reason
-                answer = (choice.message.content or "").strip()
-                elapsed = time.monotonic() - request_started
-                print(f"【返回】AI 已返回（耗时 {elapsed:.1f}s，finish_reason={finish_reason}，{len(answer)} 字）")
-                usage = getattr(response, "usage", None)
-                if usage is not None:
-                    print(f"模型用量：输入 {getattr(usage, 'prompt_tokens', 0)} Token，"
-                          f"输出 {getattr(usage, 'completion_tokens', 0)} Token")
-                if not answer:
-                    if finish_reason == "length" and attempt + 1 < retry_count:
-                        print("模型耗尽本次输出预算，使用简化问法重试")
-                        continue
-                    print(f"模型未返回正文（finish_reason={finish_reason}）")
-                    return None
-                if remember:
-                    self.conversation_history.extend((
-                        {"role": "user", "content": prompt},
-                        {"role": "assistant", "content": answer},
-                    ))
-                    self.conversation_history = self.conversation_history[-20:]
-                print(f"AI回答: {answer}")
-                return answer
-            except Exception as exc:
-                if stop_requested is not None and stop_requested.is_set():
-                    return None
-                error = describe_model_error(exc)
-                if screenshot is not None and self._is_image_unsupported_error(exc):
-                    if require_image:
-                        print("接口无法识别本题所需图片")
-                        return None
-                    if attempt + 1 < retry_count:
-                        screenshot = None
-                        print("接口拒绝图片，使用文本重试")
-                        continue
-                message = str(exc).lower()
-                if (model_error_status(exc) in (400, 422) and max_tokens > 4096
-                        and ("max_tokens" in message or "max output" in message)
-                        and attempt + 1 < retry_count):
-                    max_tokens //= 2
-                    print(f"接口拒绝当前输出上限，减半至 {max_tokens} Token 重试")
-                    continue
-                if not model_error_retryable(exc) or attempt + 1 >= retry_count:
-                    print(f"AI调用失败：{error.message}")
-                    return None
-                delay = (2 ** attempt) + random.random()
-                if delay >= deadline - time.monotonic():
-                    break
-                print(f"AI调用暂时失败：{error.message}，{delay:.1f}s 后重试")
-                if stop_requested is not None:
-                    if stop_requested.wait(delay):
-                        return None
-                else:
-                    time.sleep(delay)
-        print("模型请求已达到重试时限或次数上限")
-        return None
-
-
 class QuestionParserStrategy(ABC):
     """题目解析策略基类"""
 
@@ -1247,7 +949,7 @@ class QuestionParser:
                     ".layout-direction-container .component-htmlview"
                 )
                 direction_text = direction_elem.text.lower()
-            except:
+            except Exception:
                 pass
 
             is_multi_question_type = any(kw in direction_text for kw in [
@@ -1282,7 +984,7 @@ class QuestionParser:
                         try:
                             if reply.is_displayed() and reply.find_elements(By.CSS_SELECTOR, '.question-inputbox'):
                                 valid_replies.append(reply)
-                        except:
+                        except Exception:
                             continue
 
                     if len(valid_replies) >= 2:
@@ -1302,7 +1004,7 @@ class QuestionParser:
                 ".layout-direction-container .component-htmlview"
             )
             return direction_elem.text.strip()
-        except:
+        except Exception:
             pass
 
         try:
@@ -1311,7 +1013,7 @@ class QuestionParser:
                 ".abs-direction .content"
             )
             return direction_elem.text.strip()
-        except:
+        except Exception:
             pass
 
         try:
@@ -1320,7 +1022,7 @@ class QuestionParser:
                 ".direction-container"
             )
             return direction_elem.text.strip()
-        except:
+        except Exception:
             pass
 
         return ""
@@ -1484,7 +1186,7 @@ class QuestionParser:
             try:
                 if reply.is_displayed() and reply.find_elements(By.CSS_SELECTOR, '.sequence-view, .sortable-list-wrapper'):
                     sequence_containers.append(reply)
-            except:
+            except Exception:
                 continue
         if sequence_containers:
             print(f"     找到 {len(sequence_containers)} 道排序题")
@@ -1503,7 +1205,7 @@ class QuestionParser:
                                                 './parent::div[contains(@class, "question-common-abs-reply")]')
                     if reply not in reply_containers:
                         reply_containers.append(reply)
-                except:
+                except Exception:
                     pass
 
             if reply_containers:
@@ -1532,7 +1234,7 @@ class QuestionParser:
                 has_got_it = 'got it' in container.text.lower()
                 if has_table and has_got_it and container.is_displayed():
                     self_check_containers.append(container)
-            except:
+            except Exception:
                 continue
 
         if self_check_containers:
@@ -1565,7 +1267,7 @@ class QuestionParser:
                     has_content = has_visible_dropdown(self.driver, c)
                 if has_content and c.is_displayed():
                     valid_containers.append(c)
-            except:
+            except Exception:
                 continue
 
         if valid_containers:
@@ -1648,13 +1350,13 @@ class QuestionParser:
                         return False
                 except StaleElementReferenceException:
                     raise
-                except:
+                except Exception:
                     break
 
             return True
         except StaleElementReferenceException:
             raise
-        except:
+        except Exception:
             return False
 
     def _parse_single(self, container, number: int, directions: str = "") -> Optional[Question]:
@@ -1742,7 +1444,7 @@ class SelfCheckStrategy(QuestionParserStrategy):
         try:
             direction_elem = driver.find_element(By.CSS_SELECTOR, '.layout-direction-container, .abs-direction')
             direction_text = direction_elem.text.lower()
-        except:
+        except Exception:
             pass
 
         has_table = bool(container.find_elements(By.CSS_SELECTOR, '.ticket-view table, .ant-table-tbody'))
@@ -1760,7 +1462,7 @@ class SelfCheckStrategy(QuestionParserStrategy):
                 got_it_icon = row.find_element(By.CSS_SELECTOR, 'td:nth-child(2) .anticon')
                 if word and got_it_icon:
                     rows.append({'word': word, 'element': got_it_icon})
-            except:
+            except Exception:
                 continue
 
         return Question(
@@ -1800,7 +1502,7 @@ class SortingStrategy(QuestionParserStrategy):
                         letter = raw_letter
                         if len(spans) > 1:
                             text = spans[1].text.strip() or full_text
-            except:
+            except Exception:
                 pass
 
             if not letter:
@@ -1956,17 +1658,17 @@ class BankedClozeStrategy(QuestionParserStrategy):
                     return (clone.textContent || '').trim();
                 """, context_elem) or ""
                 context = re.sub(r'\s+', ' ', context).strip()
-            except:
+            except Exception:
                 try:
                     context = scoop.text.strip()
-                except:
+                except Exception:
                     context = ""
 
             input_box = None
             try:
                 input_box = scoop.find_element(By.CSS_SELECTOR, 'input')
                 inputs.append(input_box)
-            except:
+            except Exception:
                 pass
 
             banked_blanks.append({
@@ -2008,7 +1710,7 @@ class StandardChoiceStrategy(QuestionParserStrategy):
             try:
                 direction_elem = driver.find_element(By.CSS_SELECTOR, '.layout-direction-container, .abs-direction')
                 direction_text = direction_elem.text.lower()
-            except:
+            except Exception:
                 direction_text = ""
 
         has_listening_hint = any(kw in direction_text for kw in ['listen', 'audio', 'hear', 'conversation', 'passage', 'news'])
@@ -2021,7 +1723,7 @@ class StandardChoiceStrategy(QuestionParserStrategy):
             try:
                 direction_elem = driver.find_element(By.CSS_SELECTOR, '.layout-direction-container, .abs-direction')
                 direction_text = direction_elem.text.lower()
-            except:
+            except Exception:
                 direction_text = ""
 
         has_video_hint = any(kw in direction_text for kw in ['watch', 'video', 'clip'])
@@ -2124,7 +1826,7 @@ class MyVoiceTextStrategy(QuestionParserStrategy):
                 for elem in container.find_elements(By.CSS_SELECTOR, selector):
                     if elem.is_displayed():
                         return elem
-            except:
+            except Exception:
                 continue
         return None
 
@@ -2135,7 +1837,7 @@ class MyVoiceTextStrategy(QuestionParserStrategy):
                 text = source.text.strip()
                 if text:
                     parts.append(text)
-            except:
+            except Exception:
                 pass
         return "\n".join(parts)
 
@@ -2151,7 +1853,7 @@ class MyVoiceTextStrategy(QuestionParserStrategy):
                 text = elem.text.strip()
                 if text:
                     return text
-            except:
+            except Exception:
                 continue
 
         for selector in selectors:
@@ -2160,7 +1862,7 @@ class MyVoiceTextStrategy(QuestionParserStrategy):
                 text = elem.text.strip()
                 if text:
                     return text
-            except:
+            except Exception:
                 continue
         return ""
 
@@ -3319,7 +3021,7 @@ class TextInputStrategy(QuestionParserStrategy):
             try:
                 material = container.find_element(By.CSS_SELECTOR, '.layout-material-container')
                 material_text = material.text.lower()
-            except:
+            except Exception:
                 pass
 
             if any(kw in material_text for kw in self.WRITING_KEYWORDS):
@@ -3334,7 +3036,7 @@ class TextInputStrategy(QuestionParserStrategy):
         try:
             direction_elem = driver.find_element(By.CSS_SELECTOR, '.layout-direction-container .component-htmlview')
             direction_text = direction_elem.text.lower()
-        except:
+        except Exception:
             direction_elem = WebDriverHelper.safe_find_element(
                 driver, ['.layout-direction-container .content', '.abs-direction .content'], container)
             if direction_elem:
@@ -3376,7 +3078,7 @@ class TextInputStrategy(QuestionParserStrategy):
                     direction_elem = driver.find_element(By.CSS_SELECTOR,
                                                          ".layout-direction-container .component-htmlview")
                     effective_directions = direction_elem.text.strip()
-                except:
+                except Exception:
                     pass
 
             container_class = container.get_attribute('class') or ''
@@ -3502,15 +3204,15 @@ class TextInputStrategy(QuestionParserStrategy):
                 try:
                     material = container.find_element(By.CSS_SELECTOR, '.layout-material-container')
                     material_text = material.text.strip()
-                except:
+                except Exception:
                     pass
             if not material_text and driver:
                 try:
                     material = driver.find_element(By.CSS_SELECTOR, '.layout-material-container')
                     material_text = material.text.strip()
-                except:
+                except Exception:
                     pass
-        except:
+        except Exception:
             pass
         return material_text
 
@@ -3535,7 +3237,7 @@ class ListeningFillInStrategy(QuestionParserStrategy):
                 'fill in', 'complete', 'blank', 'blanks'
             ])
             return has_media_hint and has_fill_hint
-        except:
+        except Exception:
             return False
 
     def parse(self, container, driver, question_number: int, directions: str = "") -> Optional[Question]:
@@ -3587,7 +3289,7 @@ class ListeningFillInStrategy(QuestionParserStrategy):
                 text = scoop.find_element(By.XPATH, xpath).text.strip()
                 if text:
                     return text
-            except:
+            except Exception:
                 continue
         return ""
 
@@ -5221,7 +4923,7 @@ class AnswerExecutor:
                 opt = q.options[idx]
                 print(f"\t通过索引匹配选项 {opt.letter}: {opt.text[:30]}...")
                 return WebDriverHelper.safe_click(self.driver, opt.element)
-        except:
+        except Exception:
             pass
 
         return False
@@ -5420,7 +5122,7 @@ class AnswerExecutor:
                     raw_letter = re.sub(r'[\s.、):：]+', '', spans[0].text).upper()
                     if re.fullmatch(r'[A-Z]', raw_letter):
                         letter = raw_letter
-            except:
+            except Exception:
                 pass
             if not letter:
                 match = re.match(r'^([A-Z])\s*[.、):：]', text)
@@ -6608,7 +6310,7 @@ class AnswerExecutor:
         try:
             current = inp.get_attribute('value') or ''
             return current.strip() == ans.strip()
-        except:
+        except Exception:
             return False
 
     def _upload_my_voice_answer_file(self, q: Question, answer: str) -> bool:
@@ -6637,7 +6339,7 @@ class AnswerExecutor:
         try:
             media_list = q.element.find_element(By.CSS_SELECTOR, '.question-multi-file-upload .media-list')
             return bool(media_list.find_elements(By.XPATH, './*')) or bool(media_list.text.strip())
-        except:
+        except Exception:
             return False
 
     def _wait_my_voice_upload_ready(self, q: Question, timeout: int = 12) -> bool:
@@ -6879,7 +6581,7 @@ class AnswerExecutor:
                         if WebDriverHelper.safe_click(self.driver, btn):
                             print(f"\t点击提交按钮: {label}")
                             return True
-            except:
+            except Exception:
                 continue
 
         for selector in Selectors.SUBMIT_BUTTON:
@@ -6892,7 +6594,7 @@ class AnswerExecutor:
                         if WebDriverHelper.safe_click(self.driver, btn):
                             print(f"\t点击提交按钮: {label}")
                             return True
-            except:
+            except Exception:
                 continue
 
         # 老播放器底部「提 交」是个 div.btn（不是 button），上面的选择器容易漏掉；
@@ -7593,32 +7295,6 @@ class AnswerExecutor:
 
         except Exception as e:
             print(f"        JS备选同步失败: {str(e)[:50]}")
-            return False
-
-    def _sync_react_state(self, select_wrapper, value: str) -> bool:
-        try:
-            js = """
-            var wrapper = arguments[0];
-            var value = arguments[1];
-
-            wrapper.setAttribute('data-selected-value', value);
-
-            var hiddenInput = wrapper.querySelector('input[type="hidden"]');
-            if (hiddenInput) {
-                hiddenInput.value = value;
-                hiddenInput.dispatchEvent(new Event('change', { bubbles: true }));
-            }
-
-            if (!window.__formData) window.__formData = {};
-            var scoopIndex = wrapper.closest('[data-scoop-index]')?.getAttribute('data-scoop-index');
-            if (scoopIndex) {
-                window.__formData[scoopIndex] = value;
-            }
-
-            return true;
-            """
-            return self.driver.execute_script(js, select_wrapper, value)
-        except:
             return False
 
 
@@ -10431,7 +10107,7 @@ class SelfCheckHandler(ContentHandler):
                 word = ""
                 try:
                     word = row.find_element(By.CSS_SELECTOR, '.content-text').text.strip()
-                except:
+                except Exception:
                     pass
 
                 got_it_cell = row.find_element(By.CSS_SELECTOR, 'td:nth-child(2)')
@@ -10561,7 +10237,7 @@ class VideoHandler(ContentHandler):
                 'duration': duration or 0,
                 'element': video
             }
-        except:
+        except Exception:
             return None
 
     def _transcribe_video(self, video_url: str, duration: float) -> str:
@@ -10702,7 +10378,7 @@ class VideoHandler(ContentHandler):
                         options = elem.find_elements(By.CSS_SELECTOR, '.option, .option-wrap .option')
                         if len(options) >= 2:
                             return elem
-            except:
+            except Exception:
                 continue
         return None
 
@@ -10710,7 +10386,7 @@ class VideoHandler(ContentHandler):
         try:
             text = popup.text
             return hashlib.md5(text[:200].encode()).hexdigest()[:16]
-        except:
+        except Exception:
             return str(time.time())
 
     def _parse_popup_question(self, popup) -> Optional[Dict]:
@@ -10723,7 +10399,7 @@ class VideoHandler(ContentHandler):
                     title = elem.text.strip()
                     if title:
                         break
-                except:
+                except Exception:
                     continue
 
             option_elems = popup.find_elements(By.CSS_SELECTOR,
@@ -10740,7 +10416,7 @@ class VideoHandler(ContentHandler):
                             letter = letter_elem.text.strip().replace('.', '').replace(')', '').upper()
                             if letter:
                                 break
-                        except:
+                        except Exception:
                             continue
 
                     if not letter:
@@ -10754,7 +10430,7 @@ class VideoHandler(ContentHandler):
                             content = content_elem.text.strip()
                             if content:
                                 break
-                        except:
+                        except Exception:
                             continue
 
                     if not content:
@@ -10766,7 +10442,7 @@ class VideoHandler(ContentHandler):
                         'element': opt_elem
                     })
 
-                except:
+                except Exception:
                     continue
 
             if not options:
@@ -10890,7 +10566,7 @@ class VideoHandler(ContentHandler):
                             letter = letter_elem.text.strip().replace('.', '').replace(')', '').upper()
                             if letter:
                                 break
-                        except:
+                        except Exception:
                             continue
 
                     if letter == answer.upper():
@@ -10902,12 +10578,12 @@ class VideoHandler(ContentHandler):
 
                         try:
                             opt_elem.click()
-                        except:
+                        except Exception:
                             self.driver.execute_script("arguments[0].click();", opt_elem)
 
                         return True
 
-                except:
+                except Exception:
                     continue
 
             try:
@@ -10921,7 +10597,7 @@ class VideoHandler(ContentHandler):
                     time.sleep(0.2)
                     opt_elem.click()
                     return True
-            except:
+            except Exception:
                 pass
 
             return False
@@ -10944,7 +10620,7 @@ class VideoHandler(ContentHandler):
                     btn.click()
                     print("      [监视器]  已提交")
                     return True
-            except:
+            except Exception:
                 continue
         return False
 
@@ -10973,7 +10649,7 @@ class VideoHandler(ContentHandler):
                 if self.stop_requested.wait(0.5):
                     break
 
-            except:
+            except Exception:
                 break
 
     def _check_video_completed(self) -> bool:
@@ -10986,7 +10662,7 @@ class VideoHandler(ContentHandler):
                 if self.driver.find_elements(By.CSS_SELECTOR, indicator):
                     return True
             return False
-        except:
+        except Exception:
             return False
 
 
@@ -11021,7 +10697,7 @@ class FlashcardHandler(ContentHandler):
                     disabled_next_button = self.driver.find_element(By.CSS_SELECTOR, '.action.next.disabled')
                     if disabled_next_button:
                         break
-                except:
+                except Exception:
                     pass
                 self.driver.execute_script(
                     "arguments[0].scrollIntoView({block: 'center', behavior: 'smooth'});",
@@ -11031,7 +10707,7 @@ class FlashcardHandler(ContentHandler):
                     return False
                 try:
                     next_btn.click()
-                except:
+                except Exception:
                     self.driver.execute_script("arguments[0].click();", next_btn)
                 clicked += 1
                 if self.stop_requested.wait(0.5):
@@ -11067,7 +10743,7 @@ class FlashcardHandler(ContentHandler):
                 for elem in elems:
                     if elem.is_displayed():
                         return elem
-            except:
+            except Exception:
                 continue
         return None
 
@@ -11291,6 +10967,15 @@ class AISolver:
             tab.pop('_submission_unconfirmed', None)
             tab.pop('session_score', None)
             print(f"\n  [{task_idx + 1}/{len(selected_tabs)}] {tab.get('display') or tab.get('l1_title', '')}")
+            raw_status_text = str(tab.get('status_text') or '')
+            if tab.get('status') == 'locked' or any(
+                kw in raw_status_text for kw in ('已锁定', '未解锁', '未开放', '暂未开放', '锁定')
+            ):
+                print("  平台目录显示本任务已锁定/未开放，无法进入作答，已跳过")
+                tab['status'] = 'locked'
+                if not raw_status_text:
+                    tab['status_text'] = '已锁定'
+                continue
             if self._is_task_fully_satisfied_on_server(tab):
                 print("  平台记录已显示本任务 100% 完成且各计分项已达 85 分以上，直接跳过")
                 if on_task_started:
@@ -11873,11 +11558,32 @@ class AISolver:
                 return 'stopped'
             if not navigated:
                 cur_u = ''
+                toast_msg = ''
                 try:
                     cur_u = (self.driver.current_url or '')[:80]
                 except Exception:
                     pass
-                print(f"  点击任务后仍停留在课程目录页（{cur_u}），保留勾选跳过")
+                try:
+                    toast_msg = str(self.driver.execute_script("""
+                        const sels = [
+                            '.ant-message-notice-content',
+                            '.ant-notification-notice-description',
+                            '.ant-modal-confirm-content',
+                            '.ant-modal-body'
+                        ];
+                        for (const sel of sels) {
+                            for (const el of document.querySelectorAll(sel)) {
+                                if (!el.getClientRects || !el.getClientRects().length) continue;
+                                const t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                                if (t) return t.slice(0, 100);
+                            }
+                        }
+                        return '';
+                    """) or '').strip()
+                except Exception:
+                    toast_msg = ''
+                reason_hint = f"，页面提示：{toast_msg}" if toast_msg else ''
+                print(f"  点击任务后仍停留在课程目录页（{cur_u}）{reason_hint}，保留勾选跳过")
                 self._last_task_partial = True
                 return 'error'
 
@@ -12306,7 +12012,8 @@ class AISolver:
                 """, cand['index'])
                 if not clicked:
                     continue
-                time.sleep(11)
+                if self.stop_requested.wait(11):
+                    break
                 text = self.driver.execute_script("""
                     const clean = t => (t || '').replace(/\\s+/g, ' ').trim();
                     let text = clean(document.body.innerText);
@@ -13145,9 +12852,59 @@ class AISolver:
                 self._last_task_partial = True
                 self.processed_hashes.discard(content_hash)
                 return False
+            # 旧版 ucontent 纯阅读页（如 Learning objectives）：先关闭学习时间提示弹窗并滚过正文停留，触发平台学习进度上报
+            try:
+                self._handle_legacy_reading_page()
+            except Exception as exc:
+                logger.debug("旧版纯阅读页停留上报异常: %s", exc)
             self._last_task_empty = True
             return False
         return True
+
+    def _handle_legacy_reading_page(self, dwell_seconds: float = 12.0) -> bool:
+        """关闭旧版 ucontent 学习时间弹窗，滚动浏览正文并停留以触发平台阅读进度上报。"""
+        if self._should_stop():
+            return False
+        try:
+            self.executor._handle_confirm_dialog(timeout=1.5)
+        except Exception:
+            pass
+        scrolled = False
+        try:
+            scrolled = bool(self.driver.execute_script("""
+                const targets = [];
+                for (const el of document.querySelectorAll('.layout-container, .pc-board-right, .content-box, main, body')) {
+                    if (!el.getClientRects || !el.getClientRects().length) continue;
+                    const st = getComputedStyle(el);
+                    if (/(auto|scroll|overlay)/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 20) {
+                        targets.push(el);
+                    }
+                }
+                const root = document.scrollingElement || document.documentElement;
+                if (root && !targets.includes(root)) targets.push(root);
+                for (const t of targets) {
+                    t.scrollTop = Math.max(0, t.scrollHeight - t.clientHeight);
+                    try { t.dispatchEvent(new Event('scroll', {bubbles: true})); } catch (e) {}
+                }
+                try { window.dispatchEvent(new Event('scroll')); } catch (e) {}
+                try { document.dispatchEvent(new MouseEvent('mousemove', {bubbles: true})); } catch (e) {}
+                return targets.length > 0;
+            """))
+        except Exception:
+            scrolled = False
+        print(f"    旧版纯阅读页已关闭提示并滚动浏览，停留 {dwell_seconds:.0f}s 等待平台记录进度...")
+        if self.stop_requested.wait(dwell_seconds):
+            return False
+        try:
+            self.driver.execute_script("""
+                const root = document.scrollingElement || document.documentElement;
+                if (root) root.scrollTop = 0;
+                try { window.dispatchEvent(new Event('scroll')); } catch (e) {}
+                try { document.dispatchEvent(new MouseEvent('mousemove', {bubbles: true})); } catch (e) {}
+            """)
+        except Exception:
+            pass
+        return scrolled
 
     # ---- 新版 ipublish 播放器（course-v3）---------------------------------
     def _is_publish_page(self) -> bool:
@@ -13428,11 +13185,13 @@ class AISolver:
                     count = self._publish_scroll_readable(readable)
                     if count is None:
                         return None
-                    self._publish_open_missing_read_items(missing_titles)
-                    return count + jingdu_triggered + len(visited_lists), missing_titles
+                    handled_missing = self._publish_open_missing_read_items(missing_titles)
+                    remaining_titles = [t for t in missing_titles if t not in handled_missing]
+                    return count + jingdu_triggered + len(visited_lists) + len(handled_missing), remaining_titles
             if time.monotonic() >= wait_deadline:
-                self._publish_open_missing_read_items(missing_titles)
-                return jingdu_triggered + len(visited_lists), missing_titles
+                handled_missing = self._publish_open_missing_read_items(missing_titles)
+                remaining_titles = [t for t in missing_titles if t not in handled_missing]
+                return jingdu_triggered + len(visited_lists) + len(handled_missing), remaining_titles
             if self.stop_requested.wait(0.5):
                 break
         return None
@@ -13492,12 +13251,14 @@ class AISolver:
         return candidates
 
     def _publish_read_record_lists(self, titles: List[str]) -> set[str]:
-        """学习记录按带 data-lexical-node-anchor 的阅读块（ul/ol/p/base-paragraph）统计，逐一定位并完成进场+离场阅读。"""
+        """学习记录按带 data-lexical-node-anchor 的阅读块（折叠块/ul/ol/table/p/base-paragraph）统计，逐一定位并完成进场+离场阅读。"""
         visited = set()
         if not titles:
             return visited
         title_needles = [[title, self._publish_read_title_needles(title)] for title in titles]
         selector = (
+            '[data-lexical-node-type="collapsible-block"][data-lexical-node-anchor], '
+            '[data-lexical-node-type="collapsible-content"][data-lexical-node-anchor], '
             'ul[data-lexical-node-anchor], ol[data-lexical-node-anchor], '
             'table[data-lexical-node-anchor], '
             '[data-lexical-node-type="table"][data-lexical-node-anchor], '
@@ -13513,17 +13274,27 @@ class AISolver:
                     const [titleNeedles, blocks] = arguments;
                     const clean = text => (text || '').replace(/\s+/g, ' ').trim().toLowerCase();
                     const nodes = blocks
-                        .filter(block => block.getClientRects().length && !block.closest('[data-ipublish-question-group-type]'))
+                        .filter(block => {
+                            if (!block.getClientRects().length) return false;
+                            const grp = block.closest('[data-ipublish-question-group-type]');
+                            return !grp || grp.dataset.ipublishQuestionGroupType === 'rich_text_read_group';
+                        })
                         .map(block => {
                             const isList = block.matches('ul, ol');
                             const items = isList
                                 ? [...block.children].filter(child => child.tagName === 'LI').map(child => clean(child.innerText || child.textContent))
                                 : [clean(block.innerText || block.textContent)];
-                            const outerContainer = block.closest('table[data-lexical-node-anchor], ul[data-lexical-node-anchor], ol[data-lexical-node-anchor], [data-lexical-node-type="table"][data-lexical-node-anchor]');
+                            const outerContainer = block.closest(
+                                '[data-lexical-node-type="collapsible-block"][data-lexical-node-anchor], ' +
+                                'table[data-lexical-node-anchor], ul[data-lexical-node-anchor], ol[data-lexical-node-anchor], ' +
+                                '[data-lexical-node-type="table"][data-lexical-node-anchor]'
+                            );
                             const target = outerContainer || block;
+                            const targetText = clean(target.innerText || target.textContent);
                             return {
                                 anchor: target.dataset.lexicalNodeAnchor,
                                 tag: target.tagName,
+                                len: targetText.length,
                                 items: items.filter(Boolean),
                             };
                         });
@@ -13536,6 +13307,10 @@ class AISolver:
                                 if (m.anchor && !seen.has(m.anchor)) { seen.add(m.anchor); uniq.push(m); }
                             }
                             if (uniq.length === 1) return [[title, uniq[0].anchor, uniq[0].tag]];
+                            if (uniq.length > 1) {
+                                const starts = uniq.filter(node => node.items.some(text => text.startsWith(needle)));
+                                if (starts.length === 1) return [[title, starts[0].anchor, starts[0].tag]];
+                            }
                         }
                         return [];
                     });
@@ -13543,13 +13318,18 @@ class AISolver:
             except StaleElementReferenceException:
                 print("    阅读区块已重新加载，改为重新扫描正文")
                 return visited
+            scrolled_anchors = set()
             for title, anchor, tag in matches:
                 if self._should_stop():
                     break
+                if anchor in scrolled_anchors:
+                    visited.add(title)
+                    continue
                 try:
                     if self._publish_scroll_record_list(anchor):
                         print(f"    已滚过阅读区块<{tag}>「{title}」［{anchor}］，等待平台记录复核")
                         visited.add(title)
+                        scrolled_anchors.add(anchor)
                 except WebDriverException as exc:
                     detail = (exc.msg or type(exc).__name__).splitlines()[0][:120]
                     print(f"    阅读区块「{title}」［{anchor}］加载变化或滚动失败：{detail}")
@@ -13571,32 +13351,41 @@ class AISolver:
                    min(cls.READING_DWELL_MAX_SECONDS,
                        chars / cls.READING_DWELL_CHARS_PER_SECOND))
 
-    def _publish_read_target_info(self, key: str) -> Optional[dict]:
+    def _publish_read_target_info(self, key: str, *, premarked: bool = False) -> Optional[dict]:
         """读取锚点对应的平台阅读节点信息；折叠块取外层容器，按整块字数计时。"""
         try:
             return self.driver.execute_script(r"""
-                const key = arguments[0];
-                const leaf = document.getElementById(key)
-                    || document.querySelector('[data-lexical-node-anchor="' + CSS.escape(key) + '"]');
-                if (!leaf) return null;
-                document.querySelectorAll('[data-uc-read-target]').forEach(
-                    el => el.removeAttribute('data-uc-read-target'));
-                const block = leaf.closest('[data-lexical-node-type="collapsible-block"]') || leaf;
-                block.setAttribute('data-uc-read-target', '1');
+                const key = arguments[0], premarked = Boolean(arguments[1]);
+                let block = null;
+                if (premarked) {
+                    block = document.querySelector('[data-uc-read-target="1"]');
+                }
+                if (!block && key) {
+                    const leaf = document.getElementById(key)
+                        || document.querySelector('[data-lexical-node-anchor="' + CSS.escape(key) + '"]');
+                    if (leaf) {
+                        document.querySelectorAll('[data-uc-read-target]').forEach(
+                            el => el.removeAttribute('data-uc-read-target'));
+                        block = leaf.closest('[data-lexical-node-type="collapsible-block"]') || leaf;
+                        block.setAttribute('data-uc-read-target', '1');
+                    }
+                }
+                if (!block) return null;
                 const rect = block.getBoundingClientRect();
                 const text = (block.innerText || block.textContent || '').replace(/\s+/g, ' ').trim();
                 return {
-                    key: block.id || block.getAttribute('data-lexical-node-anchor') || key,
+                    key: block.id || block.getAttribute('data-lexical-node-anchor') || key || 'inline-read-block',
                     tag: block.tagName,
                     type: block.getAttribute('data-lexical-node-type') || '',
                     chars: text.length,
                     height: Math.round(rect.height),
+                    done: block.getAttribute('data-uc-read-done') === '1',
                 };
-            """, key) or None
+            """, key, premarked) or None
         except Exception:
             return None
 
-    def _publish_scroll_record_list(self, anchor: str) -> bool:
+    def _publish_scroll_record_list(self, anchor: str, *, premarked: bool = False) -> bool:
         """按平台阅读时长停留并彻底离场上报，长折叠块会自动补足滚动空间。"""
         scroll_list_js = r"""
             const [anchor, documentUrl, phase] = arguments;
@@ -13690,12 +13479,15 @@ class AISolver:
                 PublishFrameContext(self.driver).enter()
             except Exception:
                 pass
-            info = self._publish_read_target_info(anchor)
+            info = self._publish_read_target_info(anchor, premarked=premarked)
             if not info:
-                print(f"    阅读区块［{anchor}］：正文节点未挂载，跳过本轮")
+                print(f"    阅读区块［{anchor or 'inline'}］：正文节点未挂载，跳过本轮")
                 return False
+            if info.get('done'):
+                return True
+            display_key = info.get('key') or anchor or 'inline-read-block'
             dwell = self._publish_reading_dwell_seconds(info.get('chars'))
-            print(f"    阅读区块「{anchor}」按平台阅读时长停留 {dwell:.0f}s"
+            print(f"    阅读区块「{display_key}」按平台阅读时长停留 {dwell:.0f}s"
                   f"（{info.get('chars')} 字符，{info.get('type') or info.get('tag')}）")
             shown = self.driver.execute_script(scroll_list_js, anchor, document_url, 'enter')
             if shown.get('code') == 'hidden' and self._publish_ensure_reader_visible():
@@ -13738,26 +13530,37 @@ class AISolver:
                 return False
             # 跨过 2000ms 节流窗口后再补一次微调滚动，确保 leaveNodes 回调在非节流态下 100% 执行并上报
             self.driver.execute_script(scroll_list_js, anchor, document_url, 'nudge')
-            return not self.stop_requested.wait(2.35)
+            if self.stop_requested.wait(2.35):
+                return False
+            try:
+                self.driver.execute_script(
+                    'const b = document.querySelector(\'[data-uc-read-target="1"]\');'
+                    'if (b) b.setAttribute("data-uc-read-done", "1");'
+                )
+            except Exception:
+                pass
+            return True
         finally:
             try:
                 self.driver.execute_script(scroll_list_js, anchor, document_url, 'cleanup')
             except Exception:
                 pass
 
-    def _publish_open_missing_read_items(self, missing_titles: List[str]) -> None:
-        """针对平台学习记录里明确缺失的阅读子项（含 text 文本卡片/外部范文链接/PDF），精准定位并触发阅读上报。"""
+    def _publish_open_missing_read_items(self, missing_titles: List[str]) -> set[str]:
+        """针对平台学习记录里明确缺失的阅读子项（含普通正文/折叠块/外部范文链接/PDF），精准定位并触发完整阅读上报。"""
+        handled: set[str] = set()
         if not missing_titles or self._should_stop():
-            return
+            return handled
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
-                return
+                return handled
             for title in missing_titles[:12]:
                 if self._should_stop():
-                    return
+                    return handled
                 if '精读' in title:
                     try:
                         if self._publish_trigger_jingdukewen() > 0:
+                            handled.add(title)
                             continue
                     except Exception:
                         pass
@@ -13784,20 +13587,32 @@ class AISolver:
                             if (best) break;
                         }
                         if (!best) return null;
-                        best.scrollIntoView({block: 'center', behavior: 'instant'});
-                        for (let p = best.parentElement; p; p = p.parentElement) {
-                            const st = getComputedStyle(p);
-                            if (/(auto|scroll|overlay)/.test(st.overflowY) && p.scrollHeight > p.clientHeight + 20) {
-                                try { p.dispatchEvent(new Event('scroll', {bubbles: true})); } catch (e) {}
-                            }
-                        }
-                        try { window.dispatchEvent(new Event('scroll')); } catch (e) {}
                         const clickTarget = best.matches('a[href], button, [role="button"]') ? best
                             : (best.querySelector('a[href], button, [role="button"], [class*="link"], [class*="file"], [class*="pdf"], [class*="preview"], [data-lexical-node-type="collapsible-head"]')
                                || best.closest('a[href], button, [role="button"], [data-lexical-node-type*="link"], [data-lexical-node-type*="file"], [data-lexical-node-type*="pdf"], [data-lexical-node-type="collapsible-head"]'));
+                        let readAnchor = '';
+                        if (!clickTarget) {
+                            document.querySelectorAll('[data-uc-read-target]').forEach(
+                                el => el.removeAttribute('data-uc-read-target'));
+                            const readBlock = best.closest('[data-lexical-node-type="collapsible-block"]')
+                                || best.closest('[data-lexical-node-anchor]')
+                                || best;
+                            readBlock.setAttribute('data-uc-read-target', '1');
+                            readAnchor = readBlock.getAttribute('data-lexical-node-anchor') || readBlock.id || '';
+                        } else {
+                            best.scrollIntoView({block: 'center', behavior: 'instant'});
+                            for (let p = best.parentElement; p; p = p.parentElement) {
+                                const st = getComputedStyle(p);
+                                if (/(auto|scroll|overlay)/.test(st.overflowY) && p.scrollHeight > p.clientHeight + 20) {
+                                    try { p.dispatchEvent(new Event('scroll', {bubbles: true})); } catch (e) {}
+                                }
+                            }
+                            try { window.dispatchEvent(new Event('scroll')); } catch (e) {}
+                        }
                         return {
                             el: best,
                             clickEl: clickTarget || null,
+                            readAnchor: readAnchor,
                             tag: clickTarget ? clickTarget.tagName : best.tagName,
                             href: clickTarget && clickTarget.getAttribute ? (clickTarget.getAttribute('href') || '') : '',
                             nodeType: (clickTarget || best).getAttribute ? ((clickTarget || best).getAttribute('data-lexical-node-type') || '') : '',
@@ -13810,15 +13625,21 @@ class AISolver:
                         f"    定位到缺失阅读项「{title[:36]}」: "
                         f"<{hit.get('tag')}> type={hit.get('nodeType')!r} clickable={bool(hit.get('clickEl'))}"
                     )
+                    click_el = hit.get('clickEl')
+                    if click_el is None:
+                        read_anchor = str(hit.get('readAnchor') or '')
+                        if self._publish_scroll_record_list(read_anchor, premarked=True):
+                            print(f"    已补读缺失阅读项<{hit.get('tag')}>「{title[:36]}」，等待平台记录复核")
+                            handled.add(title)
+                        continue
                     if self.stop_requested.wait(2.0):
-                        return
+                        return handled
                     prev_handles = list(self.driver.window_handles)
                     orig_handle = self.driver.current_window_handle
-                    click_el = hit.get('clickEl')
                     if click_el is not None:
                         WebDriverHelper.safe_click(self.driver, click_el)
                         if self.stop_requested.wait(3.0):
-                            return
+                            return handled
                         new_handles = [h for h in self.driver.window_handles if h not in prev_handles]
                         for nh in new_handles:
                             try:
@@ -13856,8 +13677,10 @@ class AISolver:
                                 """)
                             except Exception:
                                 pass
+                        handled.add(title)
                 except Exception as exc:
                     print(f"    触发缺失阅读项失败: {str(exc)[:80]}")
+        return handled
 
     def _publish_scroll_readable(self, readable: List[Any]) -> Optional[int]:
         """按节流周期逐段滚过任务正文，并用临时底部垫片把节点全部推离视口上方，触发 useStudyTrack leaveNodes 上报。"""
@@ -14922,7 +14745,11 @@ class AISolver:
         if len(recorded) != 1:
             return None
         rec = recorded[0]
-        groups = [state for state in scoped_groups if state['kind'] not in ('skip', 'ai_oral', 'discussion')]
+        groups = [
+            state for state in scoped_groups
+            if state['kind'] not in ('skip', 'ai_oral', 'discussion')
+            and state.get('type') != 'evaluation_group'
+        ]
         if len(groups) != 1:
             return None
         grp = groups[0]
@@ -16878,7 +16705,7 @@ class AISolver:
                 text = direction_elem.text.strip()
                 if text:
                     return hashlib.md5(text.encode()).hexdigest()[:16]
-        except:
+        except Exception:
             pass
         return "empty"
 
@@ -16923,7 +16750,7 @@ class AISolver:
                         'title': title,
                         'is_active': 'activity' in (elem.get_attribute('class') or '').lower()
                     })
-            except:
+            except Exception:
                 continue
         return tabs
 
@@ -16951,7 +16778,7 @@ class AISolver:
                         'title': title,
                         'is_active': 'activity' in (elem.get_attribute('class') or '').lower()
                     })
-            except:
+            except Exception:
                 continue
         return tabs
 
@@ -16972,7 +16799,7 @@ class AISolver:
                     text = elem.text.strip()
                     if len(text) > 200:
                         return text
-            except:
+            except Exception:
                 continue
 
         return ""
@@ -17287,13 +17114,12 @@ class AISolver:
             reused_count = 0
             for url in audio_urls:
                 audio_key = url.split('#')[0]
-                if audio_key in cache:
-                    cached_text = cache[audio_key]
-                    if cached_text:
-                        self.ai_client.add_audio_transcript_if_new(cached_text)
-                        _record_section(cached_text)
-                        reused_count += 1
-                        injected_any = True
+                cached_text = cache.get(audio_key)
+                if cached_text:
+                    self.ai_client.add_audio_transcript_if_new(cached_text)
+                    _record_section(cached_text)
+                    reused_count += 1
+                    injected_any = True
                 elif audio_key not in self._processed_audio_tabs:
                     pending.append(url)
             if reused_count:
@@ -17338,12 +17164,12 @@ class AISolver:
                             self.ai_client.add_audio_transcript_if_new(transcript)
                             _record_section(transcript)
                             injected_any = True
+                            self._processed_audio_tabs.add(audio_key)
                             print(f"   音频转写完成（{len(transcript)}字符）")
                         else:
-                            cache[audio_key] = ""
-                            print("   音频转写为空")
-
-                        self._processed_audio_tabs.add(audio_key)
+                            cache.pop(audio_key, None)
+                            self._processed_audio_tabs.discard(audio_key)
+                            print("   音频转写为空（未写入缓存，重试时将重新转写）")
                 finally:
                     if dl_pool is not None:
                         dl_pool.shutdown(wait=False, cancel_futures=True)
@@ -17384,11 +17210,11 @@ class AISolver:
                 if any(kw in text for kw in ['listen', 'audio', 'hear', 'talk', 'conversation']):
                     if self._extract_audio_url_from_page():
                         return True
-            except:
+            except Exception:
                 pass
 
             return False
-        except:
+        except Exception:
             return False
 
     def _extract_audio_urls_from_page(self) -> List[str]:

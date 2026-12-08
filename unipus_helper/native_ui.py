@@ -1126,7 +1126,7 @@ class NativeBridge(QObject):
             self._filter == "all" or self._filter == "pending" and t["status"] != "done"
             or self._filter == "done" and t["status"] == "done"
             or self._filter == "required" and t["required"])]
-        statuses = {"done": "已完成", "doing": "进行中", "todo": "未开始", "unknown": "待确认"}
+        statuses = {"done": "已完成", "doing": "进行中", "todo": "未开始", "locked": "已锁定", "unknown": "待确认"}
         rows = []
         for task in visible:
             status = task["status"]
@@ -1158,7 +1158,10 @@ class NativeBridge(QObject):
             previous_group = group
         self.task_model.update(rows)
         selected = [t for t in tasks if t["selected"]]
-        selectable = [t for t in visible if not (state["excludeUngraded"] and t["scored"] is False)]
+        selectable = [
+            t for t in visible
+            if t.get("selectable", t.get("status") != "locked" and not (state["excludeUngraded"] and t["scored"] is False))
+        ]
         selected_visible = sum(t["selected"] for t in visible)
         self._summary = {
             "counts": counts, "visible": len(visible), "selected": len(selected),

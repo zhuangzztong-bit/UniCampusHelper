@@ -182,4 +182,6 @@ def needs_live_conversation(task):
 
 
 def selectable_task(task, exclude_ungraded=False):
+    if task.get('status') == 'locked':
+        return False
     return not (exclude_ungraded and task.get('is_scored') is False)

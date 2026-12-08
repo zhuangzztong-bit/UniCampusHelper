@@ -18,7 +18,7 @@ from .course_catalog import CourseCatalogMixin
 from .diagnostics import redact_log
 from .model_api import probe_model
 from .pta import PtaRunner
-from .task_grading import MIN_TASK_SCORE, needs_live_conversation, score_text, selectable_task
+from .task_grading import MIN_TASK_SCORE, score_text, selectable_task
 
 
 def log_level(message):
@@ -250,7 +250,14 @@ class WorkbenchController(CourseCatalogMixin):
                     self._tasks = tasks
                     self._selected = {t["id"] for t in tasks
                                       if t.get("status") != "done" and selectable_task(t, self._exclude_ungraded)}
-                self._add_log(f"扫描完成，共发现 {len(tasks)} 项任务。", "success")
+                locked_count = sum(1 for t in tasks if t.get("status") == "locked")
+                if locked_count:
+                    self._add_log(
+                        f"扫描完成，共发现 {len(tasks)} 项任务（其中 {locked_count} 项在平台侧已锁定，未自动勾选）。",
+                        "warning" if locked_count == len(tasks) else "success",
+                    )
+                else:
+                    self._add_log(f"扫描完成，共发现 {len(tasks)} 项任务。", "success")
             elif action == "run":
                 self._run_selected_tasks(selected)
             elif action == "pta":

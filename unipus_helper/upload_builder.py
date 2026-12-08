@@ -21,9 +21,8 @@ import xml.sax.saxutils as xml_escape
 import zipfile
 import zlib
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Tuple
 
-from .paths import PROJECT_ROOT
 from .voice_cloner import VOICE_TMP_DIR, find_ffmpeg
 
 

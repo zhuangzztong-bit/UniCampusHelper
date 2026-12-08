@@ -127,7 +127,21 @@ class AudioTranscriber:
                 if not os.path.isfile(os.path.join(cache_dir, "base.pt")):
                     print("       首次使用正在下载 Whisper base 模型（约 139 MB），请稍候...")
             with _ensure_stderr():
-                self.local_model = whisper.load_model("base", download_root=cache_dir)
+                try:
+                    self.local_model = whisper.load_model("base", download_root=cache_dir)
+                except RuntimeError as first_err:
+                    # 模型文件半截损坏导致 SHA256 校验失败时，清理坏文件后重试一次
+                    if "sha256" in str(first_err).lower() and cache_dir:
+                        corrupt = os.path.join(cache_dir, "base.pt")
+                        try:
+                            if os.path.isfile(corrupt):
+                                os.remove(corrupt)
+                                print("       检测到损坏的模型缓存 base.pt，已清理并重新下载...")
+                        except OSError:
+                            pass
+                        self.local_model = whisper.load_model("base", download_root=cache_dir)
+                    else:
+                        raise
             print("       本地模型加载完成")
         except ImportError:
             print("       未安装 whisper，请运行: pip install openai-whisper")

@@ -682,6 +682,152 @@ def check_ipublish_jingdukewen_spacer_and_nested_discussion() -> None:
     print("[PASS] ipublish jingdukewen click, viewport-exit spacer scroll, and nested discussion iframe passed")
 
 
+def check_unit6_missing_read_dwell_and_writing_redo() -> None:
+    """回归：非可点击缺失阅读项必须走完整停留+离场上报，且 Writing skill 含 evaluation_group 时低分可重做。"""
+    import UnipusAI_Helper as uah
+    from contextlib import contextmanager
+
+    solver = uah.AISolver.__new__(uah.AISolver)
+    solver.stop_requested = threading.Event()
+    solver._publish_scope = SimpleNamespace(document_url="https://ipub.unipus.cn/course/u6")
+    solver._publish_scope_url = "https://ipub.unipus.cn/course/u6"
+    solver._publish_record_route_matches = lambda url: True
+
+    # 1. Writing skill (84 分 < 85 分) 与 3 个 evaluation_group 共存时，仍能锁定 writing_group 重做提分
+    solver._current_directory_task = {
+        "_record_groups": [{"kind": "task", "scored": True, "progress": 100, "score": 84}],
+    }
+    wg = {"type": "writing_group", "kind": "text", "element": object()}
+    evals = [{"type": "evaluation_group", "kind": "choice", "element": object()} for _ in range(3)]
+    assert solver._publish_unrecorded_objective_group([wg, *evals]) is wg
+
+    # 2. _publish_open_missing_read_items 遇到 clickable=False 的段落/折叠块时，调用 _publish_scroll_record_list(premarked=True)
+    scroll_calls = []
+
+    class FakeDriver:
+        window_handles = ["h1"]
+        current_window_handle = "h1"
+
+        def execute_script(self, script, *args):
+            if "readBlock.setAttribute" in script:
+                needles = args[0]
+                if any("align" in n for n in needles):
+                    return {
+                        "el": object(),
+                        "clickEl": None,
+                        "readAnchor": "anc_vocab_align",
+                        "tag": "DIV",
+                        "href": "",
+                        "nodeType": "collapsible-content",
+                    }
+                return {
+                    "el": object(),
+                    "clickEl": None,
+                    "readAnchor": "",
+                    "tag": "P",
+                    "href": "",
+                    "nodeType": "base-paragraph",
+                }
+            return None
+
+    solver.driver = FakeDriver()
+    solver._publish_scroll_record_list = lambda anchor, premarked=False: scroll_calls.append((anchor, premarked)) or True
+
+    @contextmanager
+    def fake_ctx(driver):
+        yield SimpleNamespace(entered=True)
+
+    with patch.object(uah, "PublishFrameContext", side_effect=fake_ctx):
+        handled = solver._publish_open_missing_read_items([
+            "A feature article is a non-fiction piece",
+            "New words align /@9laIn/ vt. 1 (~ with)",
+        ])
+    assert handled == {
+        "A feature article is a non-fiction piece",
+        "New words align /@9laIn/ vt. 1 (~ with)",
+    }
+    assert scroll_calls == [("", True), ("anc_vocab_align", True)]
+
+    # 3. _publish_scroll_record_list 对已标记 data-uc-read-done 的元素直接跳过，避免重复停留
+    solver._publish_scroll_record_list = uah.AISolver._publish_scroll_record_list.__get__(solver)
+    solver.publish_executor = SimpleNamespace(dismiss_rules_popup=lambda: False)
+    solver._publish_read_target_info = lambda key, premarked=False: {
+        "key": "anc_vocab_align",
+        "tag": "DIV",
+        "type": "collapsible-block",
+        "chars": 3787,
+        "height": 800,
+        "done": True,
+    }
+    assert solver._publish_scroll_record_list("anc_vocab_align", premarked=True) is True
+
+    # 4. 平台目录「已锁定」任务必须识别为 locked、禁止自动勾选，且批处理前置跳过不触发连续出错熔断
+    from unipus_helper.course_catalog import CourseCatalogMixin
+    from unipus_helper.task_grading import selectable_task
+
+    assert CourseCatalogMixin._status_key("已锁定") == "locked"
+    assert CourseCatalogMixin._status_key("暂未开放") == "locked"
+    locked_task = {"l1_title": "Key facts about China", "status": "locked", "status_text": "已锁定", "is_scored": False}
+    assert selectable_task(locked_task, exclude_ungraded=False) is False
+    assert selectable_task({"l1_title": "Activity 1", "status": "todo", "is_scored": True}, exclude_ungraded=True) is True
+
+    click_called = []
+    solver.ai_client = SimpleNamespace(force_reset=lambda *a, **kw: None)
+    solver.processed_hashes = set()
+    solver._is_task_fully_satisfied_on_server = lambda t: False
+    solver._process_selected_tab = lambda *a, **kw: click_called.append(a) or "error"
+    solver.driver = SimpleNamespace(current_url="https://ucloud.unipus.cn/app/cmgt/resource-detail/20001291674")
+    solver.process_selected_tabs([dict(locked_task) for _ in range(5)])
+    assert click_called == [], "Locked tasks must be skipped before clicking"
+    assert solver._aborted_by_errors is False
+
+    # 5. 音频转写失败返回空字符串时绝不能污染缓存，二次重试必须重新转写主音频
+    attempts = []
+
+    class FlakyTranscriber:
+        def transcribe(self, url, language="en", predownloaded_path=None):
+            attempts.append(url)
+            if len(attempts) == 1:
+                return ""
+            return "Main listening passage transcript about AI education."
+
+    added_transcripts = []
+    solver._audio_transcript_cache = {}
+    solver._processed_audio_tabs = set()
+    solver._section_transcript_cache = {}
+    solver._current_section_key = ("u6", "listening")
+    solver._has_video_on_page = lambda: False
+    solver._has_audio_on_page = lambda: True
+    solver._extract_audio_urls_from_page = lambda: ["https://cdn.example.com/main.mp3"]
+    solver.video_handler = SimpleNamespace(transcriber=FlakyTranscriber())
+    solver.ai_client = SimpleNamespace(
+        force_reset=lambda *a, **kw: None,
+        add_audio_transcript_if_new=lambda text: added_transcripts.append(text) or True,
+    )
+    with patch.object(uah, "find_record_buttons", return_value=[]):
+        with patch.object(uah.AudioStrategy, "is_audio_only_page", return_value=False):
+            solver._preprocess_audio_if_needed("Exercise 1", 0, 0, skip_transcription=False)
+            assert "https://cdn.example.com/main.mp3" not in solver._audio_transcript_cache
+            assert "https://cdn.example.com/main.mp3" not in solver._processed_audio_tabs
+            assert added_transcripts == []
+            solver._preprocess_audio_if_needed("Exercise 1", 0, 0, skip_transcription=False)
+            assert len(attempts) == 2
+            assert solver._audio_transcript_cache["https://cdn.example.com/main.mp3"].startswith("Main listening")
+            assert len(added_transcripts) == 1
+
+    # 6. 旧版 ucontent 纯阅读页会关闭学习时间弹窗并滚动停留
+    dialog_closed = []
+    js_calls = []
+    solver.executor = SimpleNamespace(_handle_confirm_dialog=lambda timeout=1.5: dialog_closed.append(timeout))
+    solver.driver = SimpleNamespace(execute_script=lambda script, *a: js_calls.append(script) or True)
+    with patch.object(threading.Event, "wait", return_value=False):
+        assert solver._handle_legacy_reading_page(dwell_seconds=0.1) is True
+    assert dialog_closed == [1.5]
+    assert len(js_calls) == 2
+
+    print("[PASS] Unit 6 non-clickable read dwell, Writing redo, locked guard, audio cache & legacy reading passed")
+
+
 def main() -> int:
     from unipus_helper.meta import APP_VERSION
 
@@ -698,6 +844,7 @@ def main() -> int:
     check_setup_logging_flushes_and_handles_none_stdout()
     check_ucontent_ai_spoken_sdk_and_no_header_false_positive()
     check_ipublish_jingdukewen_spacer_and_nested_discussion()
+    check_unit6_missing_read_dwell_and_writing_redo()
     print(f"=== ALL UniCampusHelper v{APP_VERSION} RELEASE CHECKS PASSED ===")
     return 0
 

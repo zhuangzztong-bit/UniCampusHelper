@@ -151,7 +151,7 @@ class EnvironmentChecker:
             first_line = result.stdout.split('\n')[0]
             version = first_line.split()[2] if len(first_line.split()) > 2 else "未知版本"
             return version
-        except:
+        except Exception:
             return "未知版本"
 
     def _resolve_ffprobe_path(self, ffmpeg_path: str, prefer_path_lookup: bool = False) -> Optional[str]:
@@ -284,7 +284,7 @@ class EnvironmentChecker:
             # 清理下载文件
             try:
                 os.remove(zip_path)
-            except:
+            except OSError:
                 pass
 
             print("\n  请重新运行本程序以加载新的环境变量")
@@ -343,7 +343,7 @@ class EnvironmentChecker:
 
         try:
             current_path, _ = winreg.QueryValueEx(key, "Path")
-        except:
+        except OSError:
             current_path = ""
 
         # 检查是否已存在
@@ -392,14 +392,18 @@ class EnvironmentChecker:
                 print(f"     macOS: brew install --cask {self.browser.macos_package}")
             return False
 
+        if not str(self.browser.installer_url).startswith("https://"):
+            print("    安装程序地址不是 HTTPS，已拒绝自动下载。")
+            return False
+
         print(f"\n 正在下载 {self.browser.display_name} 安装程序...")
         try:
             installer_name = f"{self.browser.key.title()}Setup.exe"
             installer_path = os.path.join(tempfile.gettempdir(), installer_name)
             urllib.request.urlretrieve(self.browser.installer_url, installer_path)
-            print(f"    下载完成")
+            print("    下载完成")
             print("    启动安装程序...")
-            subprocess.Popen([installer_path], shell=True)
+            subprocess.Popen([installer_path], shell=False)
             print(f"\n  请完成 {self.browser.display_name} 安装后，重新运行本程序")
             input("按回车键退出...")
             return False

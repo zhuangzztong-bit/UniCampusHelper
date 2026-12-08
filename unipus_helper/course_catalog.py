@@ -109,6 +109,8 @@ class CourseCatalogMixin:
     @staticmethod
     def _status_key(text: str) -> str:
         value = (text or "").strip()
+        if any(kw in value for kw in ("已锁定", "未解锁", "未开放", "暂未开放", "锁定")):
+            return "locked"
         if any(kw in value for kw in ("进行中", "未完成", "继续", "待批阅", "待评分")):
             return "doing"
         if any(kw in value for kw in ("未开始", "未学习", "未做")):
