@@ -825,7 +825,14 @@ def check_unit6_missing_read_dwell_and_writing_redo() -> None:
     assert dialog_closed == [1.5]
     assert len(js_calls) == 2
 
-    print("[PASS] Unit 6 non-clickable read dwell, Writing redo, locked guard, audio cache & legacy reading passed")
+    # 7. 提交确认弹窗优先级：confirm 按钮必须在 .know-box .iKnow 引导提示之前，且引导提示受 ucOnboardingTries 防死循环保护
+    import inspect
+    dialog_src = inspect.getsource(uah.AISolver._handle_confirm_dialog_detail)
+    assert "knownConfirmSelectors" in dialog_src and "onboardingSelectors" in dialog_src
+    assert "ucOnboardingTries" in dialog_src
+    assert dialog_src.index("globalConfirmTexts.has(text)") < dialog_src.index("for (const sel of onboardingSelectors)")
+
+    print("[PASS] Unit 6 non-clickable read dwell, Writing redo, locked guard, audio cache, legacy reading & confirm priority passed")
 
 
 def main() -> int:

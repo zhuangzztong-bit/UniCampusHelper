@@ -16866,30 +16866,36 @@ class AISolver:
             }
             return {clicked: label || sel, kind: 'confirm', message: ctx.message};
         };
-        const knownSelectors = [
+        const knownConfirmSelectors = [
             '.ant-modal-confirm-btns .ant-btn-primary',
             '.ant-modal-footer .ant-btn-primary',
             '.el-message-box__btns .el-button--primary',
             '.system-info-cloud-ok-button',
+        ];
+        const onboardingSelectors = [
             '.know-box .iKnow',
         ];
-        const modalConfirmTexts = new Set(['确定', '确认', '确认提交', '继续提交', '仍要提交', '确认交卷', '我知道了', '知道了', '继续', '好的', 'OK', 'ok', 'Confirm', 'confirm']);
+        const onboardingTexts = new Set(['我知道了', '知道了', '好的']);
+        const modalConfirmTexts = new Set(['确定', '确认', '确认提交', '继续提交', '仍要提交', '确认交卷', '继续', 'OK', 'ok', 'Confirm', 'confirm']);
         const strictModalTexts = new Set(['提交', '交卷', '提交答案', 'Submit', 'submit']);
-        const globalConfirmTexts = new Set(['确定', '确认', '确认提交', '继续提交', '仍要提交', '确认交卷', '我知道了', '知道了', 'OK', 'ok']);
+        const globalConfirmTexts = new Set(['确定', '确认', '确认提交', '继续提交', '仍要提交', '确认交卷', 'OK', 'ok']);
 
         function tryDoc(doc) {
-            for (const sel of knownSelectors) {
+            // 第一优先级：明确的提交确认按钮（绝不被角落里的「我知道了」时间提示抢占）
+            for (const sel of knownConfirmSelectors) {
                 const nodes = doc.querySelectorAll(sel);
                 for (const node of nodes) {
                     if (isVisible(node)) {
                         const label = clean(node.innerText || node.textContent);
                         const info = classify(node, sel, label);
+                        if (info.kind === 'onboarding') continue;
                         clickEl(node);
                         return info;
                     }
                 }
             }
             const cands = doc.querySelectorAll('button, a, div[role="button"], .btn, span.btn');
+            let onboardingFallback = null;
             for (const el of cands) {
                 if (!isVisible(el)) continue;
                 const text = clean(el.innerText || el.textContent);
@@ -16900,8 +16906,39 @@ class AISolver:
                         || (inModal && modalConfirmTexts.has(text))
                         || (!inModal && globalConfirmTexts.has(text))) {
                     const info = classify(el, '', text);
-                    clickEl(el);
+                    if (info.kind !== 'onboarding') {
+                        clickEl(el);
+                        return info;
+                    }
+                    if (!onboardingFallback) onboardingFallback = {el, info};
+                } else if (onboardingTexts.has(text) && !onboardingFallback) {
+                    const tries = Number(el.dataset.ucOnboardingTries || 0);
+                    if (tries < 2) {
+                        onboardingFallback = {el, info: classify(el, '', text)};
+                    }
+                }
+            }
+            // 第二优先级：没有确认提交按钮时，再清理尚未超限的引导/时间提示（单元素最多点 2 次防死循环）
+            for (const sel of onboardingSelectors) {
+                const nodes = doc.querySelectorAll(sel);
+                for (const node of nodes) {
+                    if (!isVisible(node)) continue;
+                    const tries = Number(node.dataset.ucOnboardingTries || 0);
+                    if (tries >= 2) continue;
+                    node.dataset.ucOnboardingTries = String(tries + 1);
+                    const label = clean(node.innerText || node.textContent);
+                    const info = classify(node, sel, label);
+                    clickEl(node);
                     return info;
+                }
+            }
+            if (onboardingFallback) {
+                const el = onboardingFallback.el;
+                const tries = Number(el.dataset.ucOnboardingTries || 0);
+                if (tries < 2) {
+                    el.dataset.ucOnboardingTries = String(tries + 1);
+                    clickEl(el);
+                    return onboardingFallback.info;
                 }
             }
             return null;
